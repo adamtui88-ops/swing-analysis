@@ -136,7 +136,8 @@ test('a real person who moves but never swings: tracked on decoded frames, swing
   assert.equal(a.w, 800); assert.equal(a.h, 600);
   for (const m of ['takeaway', 'top', 'impact']) {
     assert.equal(a.summary[m].length, 3);
-    assert.deepEqual(a.summary[m].map((x) => x.offset), [-0.033, 0, 0.033]);
+    const offs = a.summary[m].map((x) => x.offset);
+    assert.ok(offs[0] < -0.03 && offs[0] > -0.06 && offs[1] === 0 && offs[2] > 0.03 && offs[2] < 0.06, `neighbour offsets about one frame either side: ${offs}`);
     const centre = a.summary[m][1];
     assert.equal(centre.poses, 1, `${m}: exactly one person detected`);
     assert.equal(centre.n, 33);

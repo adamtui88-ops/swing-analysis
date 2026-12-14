@@ -72,8 +72,8 @@ the app works offline.
 | Still clip | max mean-abs luminance change between samples ~0.5 s apart < 1.5 |
 | Hands barely move | wrist midpoint moves < 3% of frame height across the three marks |
 | One clearly visible golfer | a second pose with all key points ≥ 0.60 visible and ≥ 25% of frame height = "multiple people" |
-| Tiny subject | nose-to-ankle span < 30% of frame height |
-| Key points | nose, shoulders, hips, ankles inside the frame with visibility ≥ 0.60 on the mark frame and on at least one neighbour (±33 ms) |
+| Tiny subject | nose-to-ankle span < 18% of frame height is rejected; 18–30% passes with a warning to move closer |
+| Key points | nose, shoulders, hips, ankles inside the frame with visibility ≥ 0.60 on the mark frame and on at least one neighbour (about one frame either side; the app re-seeks if the browser returns the same decoded frame) |
 | Swing shape | at the top the wrist midpoint is at least 15% of torso length higher than at takeaway and within 25% of torso length of shoulder height or above; near impact it has dropped and sits within 60% of torso length of hip height |
 | View fit | shoulder x-separation ÷ torso length ≤ 0.55 for down the line, ≥ 0.75 for face-on |
 | Stance (face-on) | ankle separation ≥ 8% of frame width |
@@ -129,7 +129,45 @@ SOURCES.md              sources and which cue each supports
 - MP4 (H.264) decoding depends on the browser build. The open-source Chromium used in
   the automated tests plays WebM only; everyday Chrome, Edge, Safari and Firefox play MP4.
 
+## Verified with real clips (14 Dec 2026)
+
+Two down-the-line iPhone clips (portrait 1080×1920, H.264 .mov, driving range at
+night) were run through the live app in headless Chromium with real detections.
+The clips are not in the repository. Marks were chosen by eye from frame-by-frame
+contact sheets and checked against the decoded frames shown by the app.
+
+| Clip | Marks (s) | Backswing | Downswing | Tempo | Torso tilt takeaway → impact | Result |
+|---|---|---|---|---|---|---|
+| IMG_3678 (30 fps, regular timing) | 4.571 / 5.272 / 5.507 | 0.701 s | 0.235 s | 2.98:1 | 28.0° → 23.3° (−4.7°, spread 0.9°) | all checks pass; change under 5°, so the tempo suggestion is shown |
+| IMG_3680 (60 fps nominal, timing spread 39%) | 3.220 / 3.820 / 4.087 | 0.600 s | 0.267 s | 2.25:1 | 33.8° → 23.4° (−10.4°, spread 5.0°) | all checks pass; posture suggestion shown; tempo flagged because frame timing varies |
+
+One-frame sensitivity, measured in the app (IMG_3678): top one frame earlier → 2.47:1;
+top one frame later → 3.68:1; takeaway one frame earlier → 3.12:1; impact one frame
+later → 2.62:1. IMG_3680 moves between 1.87:1 and 2.74:1 for the same one-frame changes.
+
+Two findings from these runs:
+
+- At the exact impact frame the far (lead) ankle is partly hidden behind the trail
+  leg in a down-the-line view, and its visibility fell to 0.45–0.49, below the 0.60
+  gate. The frame one step later (0.71–0.84) passed. The app therefore asks you to
+  mark the closest *well-tracked* frame to impact and shows the neighbours so you can see why.
+- The app's "hands do not come back down" check caught an impact mark that had been
+  set while the golfer was still at the top. That is the check working as intended.
+
+### Threshold and logic changes made after the real-clip runs
+
+- **Subject size gate lowered from 30% to 18% of frame height, with a warning band
+  from 18% to 30%.** The original 30% was my own guess. In both real clips the golfer
+  spans 19–23% of a tall portrait frame and every key point tracked at ≥ 0.65 except the
+  hidden far ankle at impact. Unit test: a 20%-tall subject passes with a warning, a
+  14%-tall subject still fails.
+- **Neighbour frames are forced to be distinct decoded frames.** Seeking exactly ±33 ms
+  on a 30 fps clip returned the same frame as the mark; the app now uses the measured
+  frame step plus 2 ms and re-seeks if the browser returns the mark frame again.
+  Browser test: neighbour times must differ from the mark time.
+- **Hand position uses the better-tracked wrist when one wrist is hidden** (near impact
+  one wrist is often blurred or occluded). Unit test: a hidden wrist does not move the hand point.
+
 ## Pending
 
-- Real swing clips (down the line and face-on) from the user to verify the full
-  path end to end with real detections, and to check each number against its frames.
+- A face-on clip to verify the hip-shift path with real detections.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   LM, THRESHOLDS, median, toPixels, validateMarks, tempo, formatRatio, torsoTiltDeg, torsoTiltChange,
   hipShiftPercent, hipShiftFromLandmarks, hipShiftRelativeToTarget, checkFrameDetection, checkMarkFrames,
-  checkSwingShape, checkViewFit, checkStance, checkAnkleDrift, analyzeScan, wristMotionFrac, estimateMarks,
+  checkSwingShape, handPoint, checkViewFit, checkStance, checkAnkleDrift, analyzeScan, wristMotionFrac, estimateMarks,
 } from '../public/js/measure.js';
 
 // ---- synthetic landmark builder (pixel space, y down) ----
@@ -105,8 +105,14 @@ test('frame checks: no person, low visibility, tiny subject, out of frame, two p
   const lv = checkFrameDetection([lowVis], W, H);
   assert.equal(lv.ok, false);
   assert.ok(lv.reasons.some((r) => /not reliable/.test(r)));
-  const tiny = pose({ nose: [300, 500], la: [310, 600], ra: [290, 600] }); // 100 px tall in 720
+  const tiny = pose({ nose: [300, 500], la: [310, 600], ra: [290, 600] }); // 100 px tall in 720 = 14%
   assert.equal(checkFrameDetection([tiny], W, H).ok, false);
+  // 20% of frame height (as in a phone portrait clip filmed from a few metres) passes with a warning
+  const small = pose({ nose: [300, 450], ls: [310, 470], rs: [290, 470], lh: [310, 520], rh: [290, 520], la: [320, 594], ra: [280, 594] });
+  const sm = checkFrameDetection([small], W, H);
+  assert.equal(sm.ok, true);
+  assert.ok(sm.warnings.some((w) => /small in the frame/.test(w)));
+  assert.equal(checkFrameDetection([good], W, H).warnings.length, 0);
   const out = pose({ nose: [300, -5] });
   assert.ok(checkFrameDetection([out], W, H).reasons.some((r) => /outside the frame/.test(r)));
   const two = checkFrameDetection([good, pose({ nose: [100, 100], ls: [120, 200], rs: [80, 200], lh: [115, 350], rh: [85, 350], la: [140, 600], ra: [60, 600] })], W, H);
@@ -141,6 +147,11 @@ test('swing shape: hands must rise toward the shoulders at the top and drop near
   assert.equal(noDrop.ok, false);
   const still = checkSwingShape(takeaway, takeaway, takeaway);
   assert.equal(still.ok, false);
+  // a hidden wrist near impact must not drag the hand point away from the visible one
+  const hidden = pose({ lw: [100, 100], rw: [300, 380] }); hidden[LM.LEFT_WRIST].visibility = 0.1;
+  assert.deepEqual(handPoint(hidden), { x: 300, y: 380 });
+  assert.equal(checkSwingShape(takeaway, top, hidden).ok, true);
+  assert.deepEqual(handPoint(pose({ lw: [310, 400], rw: [290, 400] })), { x: 300, y: 400 });
 });
 
 test('view fit: edge-on shoulders fit down-the-line, wide shoulders fit face-on', () => {

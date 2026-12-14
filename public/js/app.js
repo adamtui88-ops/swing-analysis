@@ -341,21 +341,35 @@ async function runAnalysis() {
   const canvas = document.createElement('canvas');
   const scratch = document.createElement('canvas');
   video.pause();
-  const offsets = [-THRESHOLDS.NEIGHBOR_OFFSET_S, 0, THRESHOLDS.NEIGHBOR_OFFSET_S];
+  // Neighbour frames: about one frame either side. We use the measured frame
+  // step (or 33 ms) plus a small margin so a seek does not land on the same
+  // decoded frame, and we step again if the browser still returns the same frame.
+  const step = Math.max(THRESHOLDS.NEIGHBOR_OFFSET_S, state.frameStep || 0) + 0.002;
+  const offsets = [-step, 0, step];
   const frames = { takeaway: [], top: [], impact: [] };
   const lum = {};
   let n = 0;
   for (const m of MARKS) {
-    for (const off of offsets) {
+    let centerActual = null;
+    for (const off of [0, -step, step]) {
       if (token !== state.clipToken) return;
       setProgress(n++ / 9, `Decoding and tracking ${m} frame (${off >= 0 ? '+' : ''}${Math.round(off * 1000)} ms)…`);
-      const t = Math.min(duration, Math.max(0, state.marks[m] + off));
-      const { actual } = await decodeFrame(video, t, canvas);
+      let t = Math.min(duration, Math.max(0, state.marks[m] + off));
+      let { actual } = await decodeFrame(video, t, canvas);
+      let tries = 0;
+      while (off !== 0 && centerActual !== null && Math.abs(actual - centerActual) < 1e-3 && tries < 3) {
+        // Same frame as the mark: nudge further in the same direction.
+        t = Math.min(duration, Math.max(0, t + Math.sign(off) * step * 0.5));
+        ({ actual } = await decodeFrame(video, t, canvas));
+        tries++;
+      }
       const { poses } = state.engine.detect(canvas);
       const bmp = await createImageBitmap(canvas);
-      frames[m].push({ offset: off, requested: t, actual, poses, bitmap: bmp });
-      if (off === 0) lum[m] = sampleLuminance(video, scratch);
+      const distinct = off === 0 || Math.abs(actual - centerActual) >= 1e-3;
+      frames[m].push({ offset: off, requested: t, actual, poses, bitmap: bmp, distinct });
+      if (off === 0) { centerActual = actual; lum[m] = sampleLuminance(video, scratch); }
     }
+    frames[m].sort((a, b) => a.offset - b.offset);
   }
   setProgress(null);
   if (token !== state.clipToken) return;
@@ -365,9 +379,11 @@ async function runAnalysis() {
   const add = (status, text) => checks.push({ status, text });
   const markChecks = {};
   for (const m of MARKS) {
-    markChecks[m] = checkMarkFrames(frames[m], width, height);
+    markChecks[m] = checkMarkFrames(frames[m].filter((f) => f.distinct), width, height);
     if (markChecks[m].ok) add('ok', `${cap(m)} frame: one golfer tracked with all key points visible (≥ ${THRESHOLDS.VISIBILITY_MIN}) here and in ${markChecks[m].neighborsOk} nearby frame(s).`);
     else for (const r of markChecks[m].reasons) add('fail', `${cap(m)} frame: ${r}`);
+    for (const w of markChecks[m].warnings || []) add('warn', `${cap(m)} frame: ${w}`);
+    if (frames[m].some((f) => !f.distinct)) add('warn', `${cap(m)}: a neighbouring seek returned the same decoded frame; only distinct frames were used.`);
   }
   const allMarksOk = MARKS.every((m) => markChecks[m].ok);
   const P = {};

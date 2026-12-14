@@ -19,7 +19,8 @@ export const LM = {
 export const THRESHOLDS = {
   VISIBILITY_MIN: 0.60,          // required visibility for nose, shoulders, hips, ankles
   NEIGHBOR_OFFSET_S: 0.033,      // frames decoded either side of each mark (about one frame at 30 fps)
-  MIN_SUBJECT_HEIGHT_FRAC: 0.30, // nose-to-ankle span must be >= 30% of frame height ("tiny subject")
+  MIN_SUBJECT_HEIGHT_FRAC: 0.18, // nose-to-ankle span must be >= 18% of frame height ("tiny subject")
+  SMALL_SUBJECT_WARN_FRAC: 0.30, // below 30% we warn: tracking still works but fine detail is lost
   SECOND_PERSON_VIS: 0.60,       // a second pose this visible means "multiple people"
   SECOND_PERSON_HEIGHT_FRAC: 0.25,
   HANDS_UP_TORSO_FRAC: 0.25,     // at the top, wrist midpoint must be within 25% of torso length of shoulder height or higher
@@ -220,7 +221,7 @@ export function minKeyVisibility(px) {
  */
 export function checkFrameDetection(poses, width, height) {
   const reasons = [];
-  if (!poses || poses.length === 0) return { ok: false, reasons: ['No person detected in this frame.'], primary: null };
+  if (!poses || poses.length === 0) return { ok: false, reasons: ['No person detected in this frame.'], warnings: [], primary: null };
   const clearlyVisible = poses.filter(
     (p) => minKeyVisibility(p) >= THRESHOLDS.SECOND_PERSON_VIS && subjectHeightPx(p) / height >= THRESHOLDS.SECOND_PERSON_HEIGHT_FRAC,
   );
@@ -228,9 +229,12 @@ export function checkFrameDetection(poses, width, height) {
     reasons.push(`${clearlyVisible.length} people are clearly visible. Film with only the golfer in frame.`);
   }
   const primary = (clearlyVisible[0] || poses[0]);
+  const warnings = [];
   const heightFrac = subjectHeightPx(primary) / height;
   if (!(heightFrac >= THRESHOLDS.MIN_SUBJECT_HEIGHT_FRAC)) {
     reasons.push(`The golfer is too small in the frame (${(heightFrac * 100).toFixed(0)}% of frame height; need at least ${THRESHOLDS.MIN_SUBJECT_HEIGHT_FRAC * 100}%). Move the camera closer.`);
+  } else if (heightFrac < THRESHOLDS.SMALL_SUBJECT_WARN_FRAC) {
+    warnings.push(`The golfer is small in the frame (${(heightFrac * 100).toFixed(0)}% of frame height). Tracking worked, but moving the camera closer would make the angles more precise.`);
   }
   for (const i of KEY_LANDMARKS) {
     const p = primary[i];
@@ -242,7 +246,7 @@ export function checkFrameDetection(poses, width, height) {
   if (!keyVisibilityOk(primary)) {
     reasons.push(`Tracking is not reliable (lowest key-point visibility ${minKeyVisibility(primary).toFixed(2)}, need ${THRESHOLDS.VISIBILITY_MIN}). Keep head, hands and feet in view with good light.`);
   }
-  return { ok: reasons.length === 0, reasons, primary };
+  return { ok: reasons.length === 0, reasons, warnings, primary };
 }
 
 export function landmarkName(i) {
@@ -261,13 +265,23 @@ export function checkMarkFrames(frames, width, height) {
   const goodNeighbor = n.some((r) => r.ok);
   const reasons = [...c.reasons];
   if (c.ok && !goodNeighbor) reasons.push('The frames just before and after this mark did not track reliably.');
-  return { ok: c.ok && goodNeighbor, reasons, primary: c.primary, neighborsOk: n.filter((r) => r.ok).length };
+  return { ok: c.ok && goodNeighbor, reasons, warnings: c.warnings || [], primary: c.primary, neighborsOk: n.filter((r) => r.ok).length };
+}
+
+/**
+ * Hand position for a frame: the wrist midpoint when both wrists are visible,
+ * otherwise the better-tracked wrist (near impact one wrist is often hidden or blurred).
+ */
+export function handPoint(px, minVis = 0.5) {
+  const l = px[LM.LEFT_WRIST], r = px[LM.RIGHT_WRIST];
+  if (l.visibility >= minVis && r.visibility >= minVis) return midpoint(l, r);
+  return l.visibility >= r.visibility ? { x: l.x, y: l.y } : { x: r.x, y: r.y };
 }
 
 /** Did the hands rise toward the shoulders at the top and return near impact? */
 export function checkSwingShape(takeawayPx, topPx, impactPx) {
   const reasons = [];
-  const w = (p) => midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]);
+  const w = handPoint;
   const sh = (p) => midpoint(p[LM.LEFT_SHOULDER], p[LM.RIGHT_SHOULDER]);
   const hp = (p) => midpoint(p[LM.LEFT_HIP], p[LM.RIGHT_HIP]);
   const torso = torsoLengthPx(topPx);
@@ -402,7 +416,7 @@ export function borderDiff(a, b, w, h) {
 
 /** Wrist midpoint motion across the three marks as a fraction of frame height (still-golfer check). */
 export function wristMotionFrac(takeawayPx, topPx, impactPx, height) {
-  const w = (p) => midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]);
+  const w = handPoint;
   const a = w(takeawayPx), b = w(topPx), c = w(impactPx);
   return Math.max(dist(a, b), dist(b, c), dist(a, c)) / height;
 }
