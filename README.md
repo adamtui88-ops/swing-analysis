@@ -171,6 +171,41 @@ Two findings from these runs:
 - The app's "hands do not come back down" check caught an impact mark that had been
   set while the golfer was still at the top. That is the check working as intended.
 
+### AI mark estimates (how they work, and what changed on 14 Dec 2026)
+
+"Scan swing" samples about 80 frames across the clip, then re-samples frame by
+frame around the coarse takeaway and from the coarse top through impact. The
+estimate uses the hand point (wrist midpoint, or the better-tracked wrist when
+one is hidden) and this clip's own hand travel as its scale:
+
+- **takeaway**: last frame, before the top, where the hands are still within
+  10% of the hand travel of the address position (the lowest hand position in the
+  2.5 s before the top);
+- **top**: the first peak of hand height that is preceded by an address and is
+  followed by the hands dropping by 40% of the hand travel (a waggle or a high
+  finish at the start of the clip is skipped);
+- **impact**: the lowest hand position after the top, before the hands rise again
+  by 40% of the hand travel;
+- each estimate is then snapped to the nearest frame (within two frames) where
+  all key points are tracked, preferring one with tracked neighbours, because
+  the analysis needs that.
+
+Earlier the estimate needed both wrists visible (so most of the downswing was
+dropped), used fixed fractions of the frame height, and took "impact" as the
+first frame where the hands came within 3% of the frame height of the address
+position. On IMG_3678 that gave impact 5.27 s against a real 5.51 s, so the
+analysis correctly refused to give a tip ("hands do not come back down"). After
+the change the estimates on that clip are takeaway 4.59 s, top 5.18 s, impact
+5.55 s (manual marks 4.571 / 5.272 / 5.507); on IMG_3680 they are 3.23 / 3.80 /
+4.08 s (manual 3.220 / 3.820 / 4.087). The remaining difference at the top is
+real: the hands peak before the club reverses, and the app cannot see the club,
+so the note under the estimates says so. The estimates stay labelled and are
+never used until accepted. Unit tests cover a plain swing path and a path with
+a high finish and a small golfer; browser test 8 covers the UI flow.
+
+When an analysis fails, the tip card now lists the failed checks and says what
+to do (step a frame or two and set the mark again, or refilm).
+
 ### Threshold and logic changes made after the real-clip runs
 
 - **Subject size gate lowered from 30% to 18% of frame height, with a warning band

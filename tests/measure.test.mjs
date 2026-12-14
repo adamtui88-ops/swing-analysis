@@ -218,3 +218,24 @@ test('AI mark estimation finds takeaway, top and impact from a wrist path', () =
   assert.ok(Math.abs(est.marks.impact - 1.7) <= 0.1, `impact ${est.marks.impact}`);
   assert.equal(estimateMarks(samples.map((s) => ({ t: s.t, wrist: { x: 300, y: 400 } })), H).ok, false);
 });
+
+test('AI mark estimation takes the first peak as the top when the finish is higher, and the lowest hands after it as impact', () => {
+  // address 0.5 s at y=1200 (small golfer: rise is only 13% of a 1920 px frame), top y=950 at 1.0,
+  // hands lowest y=1210 at 1.3 (impact), then a high finish y=850 from 1.6 on.
+  const samples = [];
+  for (let t = 0; t <= 2.2; t += 0.033) {
+    let y = 1200;
+    if (t > 0.5 && t <= 1.0) y = 1200 - ((t - 0.5) / 0.5) * 250;
+    else if (t > 1.0 && t <= 1.3) y = 950 + ((t - 1.0) / 0.3) * 260;
+    else if (t > 1.3) y = 1210 - Math.min(1, (t - 1.3) / 0.3) * 360;
+    samples.push({ t: Number(t.toFixed(3)), wrist: { x: 500, y } });
+  }
+  const est = estimateMarks(samples, 1920);
+  assert.equal(est.ok, true, est.reasons.join(' '));
+  assert.ok(Math.abs(est.marks.takeaway - 0.5) <= 0.07, `takeaway ${est.marks.takeaway}`);
+  assert.ok(Math.abs(est.marks.top - 1.0) <= 0.04, `top ${est.marks.top}`);
+  assert.ok(Math.abs(est.marks.impact - 1.3) <= 0.04, `impact ${est.marks.impact}`);
+  // a clip cut off while the hands are still rising cannot be estimated
+  const cut = samples.filter((s) => s.t <= 0.9);
+  assert.equal(estimateMarks(cut, 1920).ok, false);
+});

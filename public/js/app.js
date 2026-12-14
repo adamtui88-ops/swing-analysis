@@ -2,7 +2,7 @@
 import {
   THRESHOLDS, LM, validateMarks, tempo, formatRatio, torsoTiltChange, hipShiftFromLandmarks, hipShiftRelativeToTarget,
   checkMarkFrames, checkSwingShape, checkViewFit, checkStance, checkAnkleDrift, analyzeScan, wristMotionFrac,
-  estimateMarks, midpoint, borderDiff, torsoTiltDeg, handPoint, median,
+  estimateMarks, midpoint, borderDiff, torsoTiltDeg, handPoint, median, keyVisibilityOk,
 } from './measure.js';
 import { PoseEngine, drawPose } from './pose.js';
 import { loadClip, seekTo, decodeFrame, scanClip, sampleLuminance, SCAN_W, SCAN_H } from './video.js';
@@ -418,36 +418,77 @@ els.estimate.addEventListener('click', async () => {
   const video = els.video;
   const canvas = document.createElement('canvas');
   const step = Math.max(2 * state.frameStep, state.clip.duration / 80);
+  const fine = Math.max(THRESHOLDS.NEIGHBOR_OFFSET_S, state.frameStep);
   const samples = [];
+  const sampleAt = async (t) => {
+    const { actual } = await decodeFrame(video, t, canvas);
+    if (samples.some((s) => Math.abs(s.t - actual) < 1e-3)) return;
+    const { poses } = state.engine.detect(canvas);
+    const p = poses[0] || null;
+    // Hand point: wrist midpoint when both wrists are tracked, else the better wrist
+    // (near impact one wrist is often hidden). Used for the trace and the estimate.
+    const hand = p && (p[LM.LEFT_WRIST].visibility >= 0.5 || p[LM.RIGHT_WRIST].visibility >= 0.5) ? handPoint(p) : null;
+    samples.push({
+      t: actual,
+      px: p,
+      wrist: hand,
+      hand,
+      nose: p && p[LM.NOSE].visibility >= 0.5 ? { x: p[LM.NOSE].x, y: p[LM.NOSE].y } : null,
+      tilt: p ? torsoTiltDeg(p) : NaN,
+    });
+  };
   try {
     video.pause();
+    // Pass 1: coarse samples over the whole clip (traces + a first estimate).
     for (let t = 0; t <= state.clip.duration; t += step) {
       if (token !== state.clipToken) return;
-      setProgress(t / state.clip.duration, 'Scanning the swing (AI)…');
-      const { actual } = await decodeFrame(video, t, canvas);
-      const { poses } = state.engine.detect(canvas);
-      const p = poses[0] || null;
-      const okVis = p && p[LM.LEFT_WRIST].visibility > 0.5 && p[LM.RIGHT_WRIST].visibility > 0.5;
-      samples.push({
-        t: actual,
-        px: p,
-        wrist: okVis ? midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]) : null,
-        hand: p && (p[LM.LEFT_WRIST].visibility >= 0.5 || p[LM.RIGHT_WRIST].visibility >= 0.5) ? handPoint(p) : null,
-        nose: p && p[LM.NOSE].visibility >= 0.5 ? { x: p[LM.NOSE].x, y: p[LM.NOSE].y } : null,
-        tilt: p ? torsoTiltDeg(p) : NaN,
-      });
+      setProgress((t / state.clip.duration) * 0.7, 'Scanning the swing (AI)…');
+      await sampleAt(t);
+    }
+    let est = estimateMarks(samples, state.clip.height);
+    // Pass 2: frame-by-frame samples around the coarse takeaway and from the top
+    // through impact, so the estimate is not limited to the coarse step.
+    if (est.ok) {
+      const ranges = [[est.marks.takeaway - step, est.marks.takeaway + step], [est.marks.top - 2 * step, est.marks.impact + 2 * step]];
+      const total = ranges.reduce((n, [a, b]) => n + (b - a) / fine, 0);
+      let done = 0;
+      for (const [a, b] of ranges) {
+        for (let t = Math.max(0, a); t <= Math.min(state.clip.duration, b); t += fine) {
+          if (token !== state.clipToken) return;
+          setProgress(0.7 + 0.3 * (done++ / total), 'Refining the marks frame by frame…');
+          await sampleAt(t);
+        }
+      }
+      samples.sort((x, y) => x.t - y.t);
+      est = estimateMarks(samples, state.clip.height);
+    }
+    // Snap each estimate to the nearest well-tracked frame within two frames, because the
+    // analysis needs every key point visible (≥ 0.60) at the mark; near impact the far
+    // ankle is often hidden for a frame or two.
+    if (est.ok) {
+      const tracked = (s) => !!(s.px && keyVisibilityOk(s.px));
+      // A neighbour must be a different decoded frame (at least 0.4 frame away) within two frames.
+      const isNb = (o, s) => { const d = Math.abs(o.t - s.t); return d >= 0.4 * fine && d <= 2 * fine && tracked(o); };
+      const trackedSides = (s) => (samples.some((o) => o.t < s.t && isNb(o, s)) ? 1 : 0) + (samples.some((o) => o.t > s.t && isNb(o, s)) ? 1 : 0);
+      for (const m of MARKS) {
+        const t0 = est.marks[m];
+        const near = samples.filter((s) => Math.abs(s.t - t0) <= 2 * fine + 1e-3 && tracked(s))
+          .map((s) => ({ s, sides: trackedSides(s), d: Math.abs(s.t - t0) }))
+          .sort((x, y) => y.sides - x.sides || x.d - y.d);
+        if (near.length) est.marks[m] = near[0].s.t;
+      }
+      if (!(est.marks.takeaway < est.marks.top && est.marks.top < est.marks.impact)) est = { ok: false, reasons: ['Estimated marks were not in order after snapping to well-tracked frames.'] };
     }
     state.poseScan = samples;
     state.poseScanStep = step;
     els.traceNote.textContent = `2D · ${samples.filter((s) => s.px).length}/${samples.length} tracked`;
-    const est = estimateMarks(samples, state.clip.height);
     if (!est.ok) {
       state.estimates = null;
       els.estimateNote.textContent = `AI could not estimate: ${est.reasons.join(' ')}`;
       els.useEstimates.hidden = true;
     } else {
       state.estimates = est.marks;
-      els.estimateNote.textContent = `AI estimates (not yet used): takeaway ${est.marks.takeaway.toFixed(2)} s, top ${est.marks.top.toFixed(2)} s, impact ${est.marks.impact.toFixed(2)} s. Check them on the frames before accepting.`;
+      els.estimateNote.textContent = `AI estimates (not yet used): takeaway ${est.marks.takeaway.toFixed(2)} s, top ${est.marks.top.toFixed(2)} s, impact ${est.marks.impact.toFixed(2)} s. They come from the hand path only: "top" is where the hands are highest, which can be a few frames before the club reverses, and "impact" is the lowest well-tracked hand position. Check them on the frames before accepting.`;
       els.useEstimates.hidden = false;
     }
     renderTicks();
@@ -589,7 +630,12 @@ async function runAnalysis() {
   renderMeasurements(view, tilt, hip, head);
   if (hardFail) {
     els.feedback.className = 'feedback';
-    els.feedback.innerHTML = `<div class="box withheld"><span class="label">No suggestion</span><p>The checks above did not pass, so no coaching suggestion is given. Fix the marks using the frames, or refilm a clearer clip: fixed camera at hand height, good light, only you in frame, head, hands and feet visible, one full swing at normal speed.</p></div>`;
+    const fails = checks.filter((c) => c.status === 'fail').map((c) => c.text);
+    const aiMarks = MARKS.some((m) => state.markSource[m] === 'ai');
+    const markProblem = fails.some((f) => /mark|frame/i.test(f));
+    els.feedback.innerHTML = `<div class="box withheld"><span class="label">No suggestion</span>
+      <p><strong>These checks failed:</strong></p><ul>${fails.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+      <p>${markProblem ? `${aiMarks ? 'The AI estimates look wrong for this clip. ' : ''}Open "The three frames" below to see which mark is off, jump to it, step a frame or two to a moment where the whole body is tracked, press "Set at this time", then analyze again.` : 'Refilm a clearer clip: fixed camera at hand height, good light, only you in frame, head, hands and feet visible, one full swing at normal speed.'}</p></div>`;
   } else {
     renderFeedback(buildFeedback({ view, tempoResult, tilt, hip, targetOnScreen: els.target.value, reference: state.reference, warnings: checks.filter((c) => c.status === 'warn').map((c) => c.text) }));
   }

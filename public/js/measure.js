@@ -429,32 +429,53 @@ export function wristMotionFrac(takeawayPx, topPx, impactPx, height) {
 
 /**
  * Estimate takeaway / top / impact from sampled frames.
- * samples: [{ t, wrist: {x,y} | null }], pixel coords. height: frame height in px.
+ * samples: [{ t, wrist: {x,y} | null }], pixel coords (the hand point: wrist midpoint or the
+ * better-tracked wrist). height: frame height in px.
  * Returns { ok, marks, reasons }.  These are ESTIMATES and are labelled as such by the UI.
  */
 export function estimateMarks(samples, height) {
-  const pts = samples.filter((s) => s.wrist);
+  const pts = samples.filter((s) => s.wrist).slice().sort((a, b) => a.t - b.t);
   if (pts.length < 6) return { ok: false, reasons: ['Not enough tracked frames to estimate marks.'] };
-  const start = pts[0].wrist;
-  const moveThresh = 0.03 * height;
-  // takeaway: last sample before the wrists leave their starting position
-  let takeawayIdx = 0;
-  for (let i = 1; i < pts.length; i++) {
-    if (dist(pts[i].wrist, start) > moveThresh) { takeawayIdx = i - 1; break; }
-    takeawayIdx = i;
+  const ys = pts.map((p) => p.wrist.y);
+  // Thresholds are judged against this clip's own hand travel, so the estimate does
+  // not depend on how large the golfer is in the frame.
+  const rise = Math.max(...ys) - Math.min(...ys);
+  if (rise < 0.05 * height) return { ok: false, reasons: ['The hands do not rise far enough for this to look like a swing.'] };
+  const moveThresh = Math.max(0.01 * height, 0.1 * rise); // hands have left the address position
+  const turnThresh = 0.4 * rise;                           // hands have reversed direction by this much
+  const ADDRESS_WINDOW_S = 2.5;                            // how far before the top to look for the address
+  // Scan peaks of hand height from the start. A peak counts as the top of the backswing
+  // only if the hands were at rest (the address) shortly before it; a high finish at the
+  // start of the clip, or a practice waggle, is skipped.
+  let from = 0, topIdx = -1, takeawayIdx = -1;
+  while (from < pts.length - 2) {
+    let peak = from, i;
+    for (i = from + 1; i < pts.length; i++) {
+      if (pts[i].wrist.y < pts[peak].wrist.y) peak = i;
+      else if (pts[i].wrist.y - pts[peak].wrist.y > turnThresh) break;
+    }
+    if (i >= pts.length) return { ok: false, reasons: ['The hands never come back down after rising; the swing may be cut off or the hands were lost near the top.'] };
+    // address: the lowest hand position in the window before this peak
+    let addr = -1;
+    for (let k = 0; k < peak; k++) {
+      if (pts[peak].t - pts[k].t > ADDRESS_WINDOW_S) continue;
+      if (addr < 0 || pts[k].wrist.y >= pts[addr].wrist.y) addr = k;
+    }
+    if (addr >= 0 && pts[addr].wrist.y - pts[peak].wrist.y >= turnThresh) {
+      // takeaway: last sample before the peak where the hands are still at the address position
+      let ta = addr;
+      for (let k = addr; k < peak; k++) if (dist(pts[k].wrist, pts[addr].wrist) <= moveThresh) ta = k;
+      if (ta < peak - 1) { topIdx = peak; takeawayIdx = ta; break; }
+    }
+    from = i;
   }
-  if (takeawayIdx >= pts.length - 3) return { ok: false, reasons: ['Could not find the start of the swing (the hands never move far from their first position).'] };
-  // top: highest wrist position (minimum y) after the takeaway
-  let topIdx = takeawayIdx + 1;
-  for (let i = takeawayIdx + 1; i < pts.length; i++) if (pts[i].wrist.y < pts[topIdx].wrist.y) topIdx = i;
-  if (topIdx >= pts.length - 1) return { ok: false, reasons: ['The hands are still rising at the end of the clip; the swing may be cut off.'] };
-  // impact: after the top, the sample closest to the takeaway wrist position
+  if (topIdx < 0) return { ok: false, reasons: ['Could not find the start of the swing (no still hand position before the hands rise).'] };
+  // impact: lowest hand position (maximum y) after the top, up to the point where the
+  // hands rise again by turnThresh (the follow-through).
   let impactIdx = topIdx + 1;
-  let best = Infinity;
   for (let i = topIdx + 1; i < pts.length; i++) {
-    const d = dist(pts[i].wrist, pts[takeawayIdx].wrist);
-    if (d < best) { best = d; impactIdx = i; }
-    if (d < moveThresh) break; // first time the hands return close to address
+    if (pts[i].wrist.y > pts[impactIdx].wrist.y) impactIdx = i;
+    else if (pts[impactIdx].wrist.y - pts[i].wrist.y > turnThresh) break;
   }
   if (!(pts[takeawayIdx].t < pts[topIdx].t && pts[topIdx].t < pts[impactIdx].t)) {
     return { ok: false, reasons: ['Estimated marks were not in order.'] };
