@@ -2,11 +2,12 @@
 import {
   THRESHOLDS, LM, validateMarks, tempo, formatRatio, torsoTiltChange, hipShiftFromLandmarks, hipShiftRelativeToTarget,
   checkMarkFrames, checkSwingShape, checkViewFit, checkStance, checkAnkleDrift, analyzeScan, wristMotionFrac,
-  estimateMarks, midpoint, borderDiff,
+  estimateMarks, midpoint, borderDiff, torsoTiltDeg, handPoint, median,
 } from './measure.js';
 import { PoseEngine, drawPose } from './pose.js';
 import { loadClip, seekTo, decodeFrame, scanClip, sampleLuminance, SCAN_W, SCAN_H } from './video.js';
 import { buildFeedback } from './feedback.js';
+import { drawTrace, drawTimeline } from './draw.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -18,7 +19,9 @@ const els = {
   tBack: $('t-back'), tDown: $('t-down'), tRatio: $('t-ratio'), tErrors: $('t-errors'), tFlags: $('t-flags'),
   saveRef: $('save-ref'), refReadout: $('ref-readout'), clearRef: $('clear-ref'),
   checks: $('checks'), frames: $('frames'), feedback: $('feedback'),
-  mDtl: $('measure-dtl'), mFaceon: $('measure-faceon'), mNone: $('measure-none'),
+  mDtl: $('measure-dtl'), mFaceon: $('measure-faceon'), mHead: $('measure-head'), mNone: $('measure-none'),
+  mode: $('mode'), infoBtn: $('info-btn'), info: $('info'), scanToggle: $('scan-toggle'), trace: $('trace'), traceNote: $('trace-note'),
+  metrics: $('metrics'), timelineCanvas: $('timeline-canvas'), sound: $('sound'),
 };
 const MARKS = ['takeaway', 'top', 'impact'];
 
@@ -37,6 +40,10 @@ const state = {
   frameStep: 1 / 30,
   busy: false,
   reference: loadReference(),
+  mode: 'guided',        // 'guided' plays takeaway → impact and pauses; 'full' plays the whole clip
+  showOverlay: true,
+  poseScan: null,        // [{ t, px, hand, wrist, nose, tilt }] from "Scan swing"; drives traces + AI estimates
+  stopAt: Infinity,
 };
 window.__swingLab = state; // exposed for tests only; holds no clip data beyond what the page already has
 
@@ -55,7 +62,7 @@ function setProgress(frac, label) {
 function fmt(t) { return Number.isFinite(t) ? `${t.toFixed(3)} s` : 'not set'; }
 function setEnabled(enabled) {
   for (const b of document.querySelectorAll('.step, .set')) b.disabled = !enabled;
-  els.play.disabled = els.speed.disabled = els.timeline.disabled = !enabled;
+  els.play.disabled = els.speed.disabled = els.sound.disabled = els.timeline.disabled = !enabled;
   els.estimate.disabled = !enabled || !state.engine.ready;
   refreshMarksUI();
 }
@@ -100,6 +107,8 @@ function resetForNewClip() {
   state.scan = null;
   state.scanSamples = null;
   state.analysis = null;
+  state.poseScan = null;
+  state.stopAt = Infinity;
   state.frameStep = 1 / 30;
   els.overlay.getContext('2d').clearRect(0, 0, els.overlay.width, els.overlay.height);
   els.ticks.innerHTML = '';
@@ -109,9 +118,13 @@ function resetForNewClip() {
   els.checks.innerHTML = '<li class="muted">Run the analysis to see checks.</li>';
   els.feedback.className = 'feedback muted';
   els.feedback.textContent = 'Waiting for an analysis.';
-  els.mDtl.hidden = els.mFaceon.hidden = true;
+  els.mDtl.hidden = els.mFaceon.hidden = els.mHead.hidden = true;
   els.mNone.hidden = false;
+  els.mNone.textContent = 'Run the analysis to see measurements.';
   els.tFlags.textContent = '';
+  renderTrace(0);
+  renderTimelineCanvas(0);
+  renderMetrics(0);
   for (const fig of els.frames.querySelectorAll('.frame')) {
     const c = fig.querySelector('canvas');
     c.width = 16; c.height = 9;
@@ -161,7 +174,7 @@ async function onFileChosen(file) {
     } else if (state.scan.warnings.length) {
       showBanner(state.scan.warnings.join('\n'), 'info');
     }
-    els.video.playbackRate = Number(els.speed.value);
+    els.video.playbackRate = Number(els.speed.dataset.rate);
     updateTimeUI();
   } catch (e) {
     if (token !== state.clipToken) return;
@@ -179,16 +192,68 @@ function updateTimeUI() {
   const t = els.video.currentTime || 0;
   els.time.textContent = `${t.toFixed(3)} s`;
   if (document.activeElement !== els.timeline) els.timeline.value = t;
-  els.play.textContent = els.video.paused ? 'Play' : 'Pause';
+  els.play.textContent = els.video.paused ? '▶' : '❚❚';
+  els.play.setAttribute('aria-label', els.video.paused ? 'Play' : 'Pause');
+  for (const b of document.querySelectorAll('.go')) b.classList.toggle('active', Number.isFinite(state.marks[b.dataset.mark]) && Math.abs(state.marks[b.dataset.mark] - t) < 0.04);
   drawOverlayForTime(t);
+  renderTrace(t);
+  renderTimelineCanvas(t);
+  renderMetrics(t);
 }
 els.video.addEventListener('timeupdate', updateTimeUI);
 els.video.addEventListener('seeked', updateTimeUI);
-els.video.addEventListener('play', updateTimeUI);
+els.video.addEventListener('play', () => { updateTimeUI(); watchPlayback(); });
 els.video.addEventListener('pause', updateTimeUI);
 els.video.addEventListener('ended', updateTimeUI);
-els.play.addEventListener('click', () => { if (els.video.paused) { els.video.playbackRate = Number(els.speed.value); els.video.play(); } else els.video.pause(); });
-els.speed.addEventListener('change', () => { els.video.playbackRate = Number(els.speed.value); });
+// While playing, refresh the overlays every video frame and stop at the guided end point.
+function watchPlayback() {
+  const v = els.video;
+  if (v.paused || v.ended) return;
+  if (v.currentTime >= state.stopAt) { v.pause(); v.currentTime = state.stopAt; return; }
+  updateTimeUI();
+  if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => watchPlayback()); else setTimeout(watchPlayback, 40);
+}
+function startPlayback() {
+  const v = els.video;
+  v.playbackRate = Number(els.speed.dataset.rate);
+  state.stopAt = Infinity;
+  if (state.mode === 'guided') {
+    const a = state.marks.takeaway, c = state.marks.impact;
+    if (Number.isFinite(a) && Number.isFinite(c) && c > a) {
+      if (v.currentTime < a - 0.005 || v.currentTime >= c - 0.005) v.currentTime = a;
+      state.stopAt = c;
+    }
+  }
+  v.play().catch((e) => showBanner(`Playback failed: ${e.message}`));
+}
+els.play.addEventListener('click', () => { if (els.video.paused) startPlayback(); else els.video.pause(); });
+const RATES = [1, 0.5, 0.25];
+els.speed.addEventListener('click', () => {
+  const cur = Number(els.speed.dataset.rate);
+  const next = RATES[(RATES.indexOf(cur) + 1) % RATES.length];
+  els.speed.dataset.rate = String(next);
+  els.speed.textContent = `${next}×`;
+  els.video.playbackRate = next;
+});
+els.sound.addEventListener('click', () => {
+  els.video.muted = !els.video.muted;
+  els.sound.textContent = els.video.muted ? 'Sound off' : 'Sound on';
+  els.sound.setAttribute('aria-pressed', String(!els.video.muted));
+});
+for (const b of els.mode.querySelectorAll('.seg-btn')) {
+  b.addEventListener('click', () => {
+    state.mode = b.dataset.mode;
+    for (const x of els.mode.querySelectorAll('.seg-btn')) { x.classList.toggle('active', x === b); x.setAttribute('aria-selected', String(x === b)); }
+    if (state.mode === 'full') state.stopAt = Infinity;
+  });
+}
+els.scanToggle.addEventListener('click', () => {
+  state.showOverlay = !state.showOverlay;
+  els.scanToggle.textContent = state.showOverlay ? 'Scan on' : 'Scan off';
+  els.scanToggle.setAttribute('aria-pressed', String(state.showOverlay));
+  updateTimeUI();
+});
+els.infoBtn.addEventListener('click', () => { if (els.info.showModal) els.info.showModal(); else els.info.setAttribute('open', ''); });
 els.timeline.addEventListener('input', () => { els.video.pause(); els.video.currentTime = Number(els.timeline.value); });
 for (const b of document.querySelectorAll('.step')) {
   b.addEventListener('click', async () => {
@@ -267,15 +332,82 @@ renderReference();
 function drawOverlayForTime(t) {
   const ctx = els.overlay.getContext('2d');
   ctx.clearRect(0, 0, els.overlay.width, els.overlay.height);
-  if (!state.analysis) return;
+  if (!state.showOverlay) return;
+  const exact = analysedFrameAt(t);
+  if (exact) { exact.poses.forEach((p, i) => drawPose(ctx, p, { dim: i > 0, radius: Math.max(3, els.overlay.width / 240) })); return; }
+  const s = scanSampleAt(t);
+  if (s?.px) drawPose(ctx, s.px, { color: '#4caf7a', radius: Math.max(2.5, els.overlay.width / 300) });
+}
+function analysedFrameAt(t) {
+  if (!state.analysis) return null;
+  for (const m of MARKS) for (const f of state.analysis.frames[m] || []) if (Math.abs(f.actual - t) < 0.012) return f;
+  return null;
+}
+function scanSampleAt(t, tol) {
+  if (!state.poseScan?.length) return null;
+  let best = null, bestD = Infinity;
+  for (const s of state.poseScan) { const d = Math.abs(s.t - t); if (d < bestD) { bestD = d; best = s; } }
+  const limit = tol ?? Math.max(0.06, (state.poseScanStep || 0) * 0.75);
+  return bestD <= limit ? best : null;
+}
+function currentPoseAt(t) {
+  const f = analysedFrameAt(t);
+  if (f?.poses?.length) return f.poses[0];
+  return scanSampleAt(t)?.px || null;
+}
+
+// ---------- trace pane, timeline curves, metric chips ----------
+function markHands() {
+  const out = [];
   for (const m of MARKS) {
-    for (const f of state.analysis.frames[m] || []) {
-      if (Math.abs(f.actual - t) < 0.012) {
-        f.poses.forEach((p, i) => drawPose(ctx, p, { dim: i > 0, radius: Math.max(3, els.overlay.width / 240) }));
-        return;
-      }
-    }
+    const t = state.marks[m];
+    if (!Number.isFinite(t)) continue;
+    const pose = currentPoseAt(t);
+    out.push({ name: m, label: { takeaway: 'TA', top: 'TOP', impact: 'IMP' }[m], t, hand: pose ? handPoint(pose) : null });
   }
+  return out;
+}
+function renderTrace(t) {
+  if (!state.clip) { drawTrace(els.trace, { samples: [], placeholder: 'Hand path appears here' }); return; }
+  drawTrace(els.trace, {
+    samples: state.poseScan || [],
+    pathFrom: Number.isFinite(state.marks.takeaway) ? state.marks.takeaway - 0.05 : -Infinity,
+    currentT: t,
+    pose: currentPoseAt(t),
+    marks: markHands(),
+    placeholder: state.engine.ready ? 'Tap "Scan swing" to see the hand path' : 'Pose engine not ready',
+  });
+}
+function renderTimelineCanvas(t) {
+  const scan = state.poseScan || [];
+  const series = scan.length ? [
+    { color: '#2a9d5c', points: scan.map((s) => ({ t: s.t, v: s.tilt })) },
+    { color: '#e8822a', points: scan.map((s) => ({ t: s.t, v: s.hand ? -s.hand.y : NaN })) },
+    { color: '#7b5cc4', points: scan.map((s) => ({ t: s.t, v: s.nose ? -s.nose.y : NaN })) },
+  ] : [];
+  const marks = MARKS.map((m) => ({ t: state.marks[m], kind: 'user' }));
+  if (state.estimates) for (const m of MARKS) marks.push({ t: state.estimates[m], kind: 'ai' });
+  drawTimeline(els.timelineCanvas, { duration: state.clip?.duration, currentT: state.clip ? t : NaN, series, marks });
+}
+function renderMetrics(t) {
+  const chips = els.metrics.querySelectorAll('.metric');
+  const set = (i, label, value) => { chips[i].childNodes[1].textContent = label + ' '; chips[i].querySelector('b').textContent = value; };
+  const a = state.analysis;
+  const r = tempo(state.marks);
+  set(0, 'Tempo', r.ok ? formatRatio(r.ratio) : '–');
+  if (a && !a.hardFail && (a.tilt || a.hip)) {
+    if (a.tilt) set(1, 'Torso tilt', Number.isFinite(a.tilt.change) ? `${a.tilt.takeaway.toFixed(0)}° → ${a.tilt.impact.toFixed(0)}°` : '–');
+    else set(1, 'Hip shift', Number.isFinite(a.hip.percent) ? `${a.hip.percent > 0 ? '+' : ''}${a.hip.percent.toFixed(0)}%` : '–');
+    set(2, 'Head height', a.head && Number.isFinite(a.head.change) ? `${a.head.change > 0 ? '+' : ''}${a.head.change.toFixed(0)} px` : '–');
+    return;
+  }
+  // Live values at the playhead from the pose scan (estimates, not the checked measurement).
+  const pose = currentPoseAt(t);
+  const tilt = pose ? torsoTiltDeg(pose) : NaN;
+  set(1, 'Torso tilt', Number.isFinite(tilt) ? `${tilt.toFixed(0)}°` : '–');
+  const ref = Number.isFinite(state.marks.takeaway) ? currentPoseAt(state.marks.takeaway) : state.poseScan?.find((s) => s.px)?.px;
+  const head = pose && ref && pose[LM.NOSE].visibility >= 0.5 && ref[LM.NOSE].visibility >= 0.5 ? pose[LM.NOSE].y - ref[LM.NOSE].y : NaN;
+  set(2, 'Head height', Number.isFinite(head) ? `${head > 0 ? '+' : ''}${head.toFixed(0)} px` : '–');
 }
 
 // ---------- AI estimates ----------
@@ -291,13 +423,23 @@ els.estimate.addEventListener('click', async () => {
     video.pause();
     for (let t = 0; t <= state.clip.duration; t += step) {
       if (token !== state.clipToken) return;
-      setProgress(t / state.clip.duration, 'Estimating marks (AI)…');
+      setProgress(t / state.clip.duration, 'Scanning the swing (AI)…');
       const { actual } = await decodeFrame(video, t, canvas);
       const { poses } = state.engine.detect(canvas);
-      const p = poses[0];
+      const p = poses[0] || null;
       const okVis = p && p[LM.LEFT_WRIST].visibility > 0.5 && p[LM.RIGHT_WRIST].visibility > 0.5;
-      samples.push({ t: actual, wrist: okVis ? midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]) : null });
+      samples.push({
+        t: actual,
+        px: p,
+        wrist: okVis ? midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]) : null,
+        hand: p && (p[LM.LEFT_WRIST].visibility >= 0.5 || p[LM.RIGHT_WRIST].visibility >= 0.5) ? handPoint(p) : null,
+        nose: p && p[LM.NOSE].visibility >= 0.5 ? { x: p[LM.NOSE].x, y: p[LM.NOSE].y } : null,
+        tilt: p ? torsoTiltDeg(p) : NaN,
+      });
     }
+    state.poseScan = samples;
+    state.poseScanStep = step;
+    els.traceNote.textContent = `2D · ${samples.filter((s) => s.px).length}/${samples.length} tracked`;
     const est = estimateMarks(samples, state.clip.height);
     if (!est.ok) {
       state.estimates = null;
@@ -314,7 +456,7 @@ els.estimate.addEventListener('click', async () => {
   } finally {
     setProgress(null);
     state.busy = false;
-    await seekTo(video, 0).catch(() => {});
+    await seekTo(video, Number.isFinite(state.marks.takeaway) ? state.marks.takeaway : 0).catch(() => {});
     updateTimeUI();
   }
 });
@@ -425,9 +567,12 @@ async function runAnalysis() {
 
   // ----- measurements -----
   const tempoResult = tempo(state.marks);
-  let tilt = null, hip = null;
+  let tilt = null, hip = null, head = null;
   if (allMarksOk && !hardFail) {
     const good = (m) => frames[m].map((f, i) => ({ f, ok: i === 1 || (f.poses.length && checkMarkFrames([{ offset: 0, poses: f.poses }, { offset: 1, poses: f.poses }], width, height).ok) })).filter((x) => x.ok).map((x) => x.f.poses[0]);
+    // Head height: nose y at impact minus nose y at takeaway, pixels, y down (negative = head higher).
+    const noseA = good('takeaway').map((p) => p[LM.NOSE].y), noseB = good('impact').map((p) => p[LM.NOSE].y);
+    head = { takeaway: median(noseA), impact: median(noseB), change: median(noseB) - median(noseA), spread: Math.max(Math.max(...noseA) - Math.min(...noseA), Math.max(...noseB) - Math.min(...noseB)) };
     if (view === 'dtl') {
       tilt = torsoTiltChange(good('takeaway'), good('impact'));
     } else {
@@ -437,11 +582,11 @@ async function runAnalysis() {
       hip = { ...main, spread, reliable: Number.isFinite(spread) && spread <= 10, relative: hipShiftRelativeToTarget(main.screenDirection, els.target.value) };
     }
   }
-  state.analysis = { frames, checks, tempoResult, tilt, hip, view, hardFail };
+  state.analysis = { frames, checks, tempoResult, tilt, hip, head, view, hardFail };
 
   renderChecks(checks);
   renderFrames(frames, markChecks);
-  renderMeasurements(view, tilt, hip);
+  renderMeasurements(view, tilt, hip, head);
   if (hardFail) {
     els.feedback.className = 'feedback';
     els.feedback.innerHTML = `<div class="box withheld"><span class="label">No suggestion</span><p>The checks above did not pass, so no coaching suggestion is given. Fix the marks using the frames, or refilm a clearer clip: fixed camera at hand height, good light, only you in frame, head, hands and feet visible, one full swing at normal speed.</p></div>`;
@@ -449,6 +594,7 @@ async function runAnalysis() {
     renderFeedback(buildFeedback({ view, tempoResult, tilt, hip, targetOnScreen: els.target.value, reference: state.reference, warnings: checks.filter((c) => c.status === 'warn').map((c) => c.text) }));
   }
   state.busy = false;
+  if (hardFail) $('panel-checks').open = true; else $('panel-measure').open = true;
   await seekTo(video, state.marks.takeaway).catch(() => {});
   updateTimeUI();
 }
@@ -493,10 +639,12 @@ function paintFrame(canvas, f, ok) {
   f.poses.forEach((p, i) => drawPose(ctx, p, { dim: i > 0 || !ok, radius: Math.max(3, canvas.width / 240) }));
 }
 
-function renderMeasurements(view, tilt, hip) {
+function renderMeasurements(view, tilt, hip, head) {
   els.mNone.hidden = !!(tilt || hip);
   els.mDtl.hidden = !tilt;
   els.mFaceon.hidden = !hip;
+  els.mHead.hidden = !head;
+  if (head) $('m-head').textContent = Number.isFinite(head.change) ? `${head.change > 0 ? '+' : ''}${head.change.toFixed(0)} px (spread ${head.spread.toFixed(0)} px across nearby frames)` : 'n/a';
   if (tilt) {
     $('m-tilt-a').textContent = Number.isFinite(tilt.takeaway) ? `${tilt.takeaway.toFixed(1)}°` : 'n/a';
     $('m-tilt-b').textContent = Number.isFinite(tilt.impact) ? `${tilt.impact.toFixed(1)}°` : 'n/a';
@@ -509,7 +657,7 @@ function renderMeasurements(view, tilt, hip) {
     $('m-hip-pct').textContent = Number.isFinite(hip.percent) ? `${hip.percent > 0 ? '+' : ''}${hip.percent.toFixed(0)}% (spread ${Number.isFinite(hip.spread) ? hip.spread.toFixed(0) : '?'} pts)` : 'n/a';
     $('m-hip-dir').textContent = `${hip.screenDirection} on screen · ${hip.relative}`;
   }
-  if (!tilt && !hip) els.mNone.textContent = 'Measurements are withheld because a check failed. See the checks and frames above.';
+  if (!tilt && !hip) { els.mNone.textContent = 'Measurements are withheld because a check failed. See the checks and frames above.'; $('panel-measure').open = true; }
 }
 
 function renderFeedback(fb) {
@@ -517,14 +665,18 @@ function renderFeedback(fb) {
   const src = (fb.sources || []).map((s) => `<code>${s}</code>`).join(' ');
   els.feedback.innerHTML = `
     <h3>${esc(fb.title)}</h3>
-    ${fb.measurement ? `<div class="box"><span class="label">Measured in this clip</span><p>${esc(fb.measurement)}</p><p class="small muted">Supporting frames: ${(fb.frames || []).join(', ')} (see section 5).</p></div>` : ''}
+    ${fb.measurement ? `<p class="lead">${esc(fb.measurement)}</p>` : ''}
+    ${fb.practice ? `<p class="lead"><strong>Try:</strong> ${esc(fb.practice)}</p>` : ''}
+    <details class="more"><summary>Why, sources and limits</summary>
+    ${fb.measurement ? `<div class="box"><span class="label">Measured in this clip</span><p>${esc(fb.measurement)}</p><p class="small muted">Supporting frames: ${(fb.frames || []).join(', ')} (see "The three frames").</p></div>` : ''}
     ${fb.explain ? `<div class="box"><span class="label">What might explain it</span><p>${esc(fb.explain)}</p></div>` : ''}
     ${fb.idea ? `<div class="box"><span class="label">Coaching idea (not a measurement)</span><p>${esc(fb.idea)}</p><p class="small muted">Sources: ${src} in SOURCES.md</p></div>` : ''}
     ${fb.practice ? `<div class="box"><span class="label">Try this</span><p>${esc(fb.practice)}</p></div>` : ''}
     ${fb.check ? `<div class="box"><span class="label">Check on your next swing</span><p>${esc(fb.check)}</p></div>` : ''}
     ${fb.withheld?.length ? `<div class="box withheld"><span class="label">Withheld</span><ul>${fb.withheld.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
     ${fb.warnings?.length ? `<div class="box withheld"><span class="label">Warnings</span><ul>${fb.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
-    <div class="box"><span class="label">Limits</span><ul>${fb.caveats.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`;
+    <div class="box"><span class="label">Limits</span><ul>${fb.caveats.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
+    </details>`;
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
@@ -532,4 +684,6 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 els.file.addEventListener('change', () => onFileChosen(els.file.files[0]));
 els.targetWrap.hidden = els.view.value !== 'faceon';
 setEnabled(false);
-initEngine();
+renderTrace(0);
+renderTimelineCanvas(0);
+initEngine().then(() => renderTrace(0));
