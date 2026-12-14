@@ -199,6 +199,32 @@ test('replacing the clip clears marks, overlays, measurements and revokes the ol
   assert.equal(s.ticks, 0);
 });
 
+test('when the browser blocks automatic playback (iOS Low Power Mode) the clip is read by seeking', async () => {
+  const p3 = await browser.newPage();
+  await p3.addInitScript(() => {
+    HTMLMediaElement.prototype.play = function () {
+      const e = new DOMException('The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.', 'NotAllowedError');
+      return Promise.reject(e);
+    };
+  });
+  await p3.goto(base + '/');
+  await p3.waitForFunction(() => /ready/.test(document.getElementById('engine-status').textContent), null, { timeout: 60000 });
+  await p3.setInputFiles('#file', fx('person-pan.webm'));
+  await p3.waitForFunction(() => window.__swingLab.scan !== null || !document.getElementById('banner').hidden, null, { timeout: 60000 });
+  await p3.waitForFunction(() => document.getElementById('progress').hidden && window.__swingLab.busy === false, null, { timeout: 60000 });
+  const s = await p3.evaluate(() => ({ method: window.__swingLab.scanMethod, n: window.__swingLab.scanSamples.length, still: window.__swingLab.scan.still, blank: window.__swingLab.scan.blank, cv: window.__swingLab.scan.intervalCV, banner: document.getElementById('banner').textContent, setDisabled: document.querySelector('.set').disabled, emptyShown: !document.getElementById('stage-empty').hidden }));
+  assert.equal(s.method, 'seek');
+  assert.ok(s.n > 20, `sampled ${s.n} frames by seeking`);
+  assert.equal(s.still, false);
+  assert.equal(s.blank, false);
+  assert.ok(Number.isNaN(s.cv));
+  assert.doesNotMatch(s.banner, /Playback failed/);
+  assert.match(s.banner, /could not be checked/);
+  assert.equal(s.setDisabled, false, 'marks can be set');
+  assert.equal(s.emptyShown, false);
+  await p3.close();
+});
+
 test('a missing model file gives a helpful error', async () => {
   const p2 = await browser.newPage();
   await p2.route('**/vendor/models/pose_landmarker_lite.task', (route) => route.fulfill({ status: 404, body: 'missing' }));

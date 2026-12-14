@@ -151,10 +151,35 @@ export async function scanClip(video, { onProgress, shouldAbort } = {}) {
   try {
     await video.play();
   } catch (e) {
+    // iOS Low Power Mode and some browsers refuse play() without a tap.
+    // Fall back to stepping through the clip with seeks; no playback needed.
+    if (e && (e.name === 'NotAllowedError' || /not allowed/i.test(e.message))) {
+      return scanBySeeking(video, { onProgress, shouldAbort });
+    }
     throw new Error(`Playback failed: ${e.message}`);
   }
   await Promise.race([finished, new Promise((r) => setTimeout(r, (video.duration + 5) * 1000))]);
   video.pause();
   await seekTo(video, 0);
-  return { samples, usedFrameCallback: hasRVFC };
+  return { samples, usedFrameCallback: hasRVFC, method: 'playback' };
+}
+
+/**
+ * Fallback scan: seek through the clip at about 12 samples per second and
+ * read each decoded frame. Works without playback permission. Frame timing
+ * cannot be measured this way, so the result says timingKnown: false.
+ */
+export async function scanBySeeking(video, { onProgress, shouldAbort } = {}) {
+  const scratch = document.createElement('canvas');
+  const samples = [];
+  const step = Math.max(1 / 30, Math.min(1 / 12, video.duration / 150));
+  video.pause();
+  for (let t = 0; t <= video.duration; t += step) {
+    if (shouldAbort?.()) break;
+    const actual = await seekTo(video, t);
+    samples.push({ t: actual, lum: sampleLuminance(video, scratch) });
+    onProgress?.(t / video.duration);
+  }
+  await seekTo(video, 0);
+  return { samples, usedFrameCallback: false, method: 'seek', timingKnown: false };
 }

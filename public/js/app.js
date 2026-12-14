@@ -32,6 +32,7 @@ const state = {
   estimates: null,       // { takeaway, top, impact } AI estimates, never used until accepted
   scan: null,            // analyzeScan() output
   scanSamples: null,
+  scanMethod: null,
   analysis: null,        // last analysis result (frames + measurements)
   frameStep: 1 / 30,
   busy: false,
@@ -140,10 +141,11 @@ async function onFileChosen(file) {
     setEnabled(true);
     // Playback scan: frame timing, blank/still detection, camera steadiness hint.
     setProgress(0, 'Reading the clip…');
-    const { samples } = await scanClip(els.video, { onProgress: (f) => setProgress(f, 'Reading the clip…'), shouldAbort: () => token !== state.clipToken });
+    const scanned = await scanClip(els.video, { onProgress: (f) => setProgress(f, 'Reading the clip…'), shouldAbort: () => token !== state.clipToken });
     if (token !== state.clipToken) return;
-    state.scanSamples = samples;
-    state.scan = analyzeScan(samples, { width: SCAN_W, height: SCAN_H });
+    state.scanSamples = scanned.samples;
+    state.scanMethod = scanned.method;
+    state.scan = analyzeScan(scanned.samples, { width: SCAN_W, height: SCAN_H, timingKnown: scanned.timingKnown !== false });
     if (Number.isFinite(state.scan.fps) && state.scan.fps > 5 && state.scan.fps < 240) {
       state.frameStep = 1 / state.scan.fps;
       els.fps.textContent = `~${state.scan.fps.toFixed(1)} fps from frame timing`;
@@ -165,8 +167,7 @@ async function onFileChosen(file) {
     if (token !== state.clipToken) return;
     setProgress(null);
     showBanner(e.message);
-    els.stageEmpty.hidden = false;
-    els.clipInfo.textContent = '';
+    if (!state.clip) { els.stageEmpty.hidden = false; els.clipInfo.textContent = ''; }
     setEnabled(false);
   } finally {
     state.busy = false;
@@ -416,6 +417,7 @@ async function runAnalysis() {
   if (state.scan) {
     if (state.scan.intervalCV > THRESHOLDS.FRAME_INTERVAL_CV_MAX) add('warn', `Frame timing varies (interval spread ${(state.scan.intervalCV * 100).toFixed(0)}%). Speed may not be constant; tempo times are file timestamps.`);
     else if (Number.isFinite(state.scan.intervalCV)) add('ok', `Frame timing is regular (~${state.scan.fps.toFixed(1)} fps, spread ${(state.scan.intervalCV * 100).toFixed(0)}%). Playback speed treated as constant.`);
+    else if (state.scanMethod === 'seek') add('warn', 'Frame timing was not checked: the browser blocked automatic playback (for example iOS Low Power Mode), so the clip was read by seeking instead. Tempo uses file timestamps.');
   }
   for (const m of MARKS) add('ok', `${cap(m)} mark at ${state.marks[m].toFixed(3)} s is ${state.markSource[m] === 'ai' ? 'an AI estimate you accepted' : 'user-selected'}; frame decoded at ${frames[m][1].actual.toFixed(3)} s.`);
 

@@ -187,6 +187,11 @@ test('scan: blank, still and moving clips; frame-timing variability', () => {
   const varied = analyzeScan(times.map((t, i) => ({ t, lum: noisy(i * 50) })), { width: w, height: h });
   assert.ok(varied.intervalCV > THRESHOLDS.FRAME_INTERVAL_CV_MAX);
   assert.ok(varied.warnings.some((x) => /Frame timing varies/.test(x)));
+  // seek-based scan (playback blocked): still/blank checks run, timing is reported as unknown
+  const seeked = analyzeScan(Array.from({ length: 10 }, (_, i) => ({ t: i / 12, lum: noisy(i * 50) })), { width: w, height: h, timingKnown: false });
+  assert.equal(seeked.still, false);
+  assert.ok(Number.isNaN(seeked.intervalCV));
+  assert.ok(seeked.warnings.some((x) => /could not be checked/.test(x)));
 });
 
 test('wrist motion across marks flags a still golfer', () => {

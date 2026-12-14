@@ -385,6 +385,10 @@ export function analyzeScan(samples, opts = {}) {
     result.warnings.push(`The edges of the frame changed a lot (${result.borderMotion.toFixed(1)}/255). The camera may not be steady; use a tripod.`);
   }
   // Frame timing: coefficient of variation of presented-frame intervals.
+  if (opts.timingKnown === false) {
+    result.warnings.push('Frame timing could not be checked because the browser did not allow automatic playback (for example iOS Low Power Mode). Tempo still uses the file timestamps.');
+    return result;
+  }
   const dts = [];
   for (let k = 1; k < samples.length; k++) {
     const dt = samples[k].t - samples[k - 1].t;
