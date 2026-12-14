@@ -1,0 +1,517 @@
+// Swing Lab UI. State lives here; math lives in measure.js; pose in pose.js.
+import {
+  THRESHOLDS, LM, validateMarks, tempo, formatRatio, torsoTiltChange, hipShiftFromLandmarks, hipShiftRelativeToTarget,
+  checkMarkFrames, checkSwingShape, checkViewFit, checkStance, checkAnkleDrift, analyzeScan, wristMotionFrac,
+  estimateMarks, midpoint, borderDiff,
+} from './measure.js';
+import { PoseEngine, drawPose } from './pose.js';
+import { loadClip, seekTo, decodeFrame, scanClip, sampleLuminance, SCAN_W, SCAN_H } from './video.js';
+import { buildFeedback } from './feedback.js';
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  file: $('file'), view: $('view'), target: $('target'), targetWrap: $('target-wrap'), clipInfo: $('clip-info'),
+  video: $('video'), overlay: $('overlay'), stageEmpty: $('stage-empty'), play: $('play'), speed: $('speed'),
+  timeline: $('timeline'), ticks: $('ticks'), time: $('time-readout'), fps: $('fps-readout'),
+  estimate: $('estimate'), estimateNote: $('estimate-note'), useEstimates: $('use-estimates'), analyze: $('analyze'),
+  progress: $('progress'), banner: $('banner'), engineStatus: $('engine-status'), engineInfo: $('engine-info'),
+  tBack: $('t-back'), tDown: $('t-down'), tRatio: $('t-ratio'), tErrors: $('t-errors'), tFlags: $('t-flags'),
+  saveRef: $('save-ref'), refReadout: $('ref-readout'), clearRef: $('clear-ref'),
+  checks: $('checks'), frames: $('frames'), feedback: $('feedback'),
+  mDtl: $('measure-dtl'), mFaceon: $('measure-faceon'), mNone: $('measure-none'),
+};
+const MARKS = ['takeaway', 'top', 'impact'];
+
+const state = {
+  engine: new PoseEngine(),
+  engineError: null,
+  clip: null,            // { url, duration, width, height, name }
+  clipToken: 0,
+  marks: { takeaway: NaN, top: NaN, impact: NaN },
+  markSource: { takeaway: null, top: null, impact: null }, // 'user' | 'ai'
+  estimates: null,       // { takeaway, top, impact } AI estimates, never used until accepted
+  scan: null,            // analyzeScan() output
+  scanSamples: null,
+  analysis: null,        // last analysis result (frames + measurements)
+  frameStep: 1 / 30,
+  busy: false,
+  reference: loadReference(),
+};
+window.__swingLab = state; // exposed for tests only; holds no clip data beyond what the page already has
+
+// ---------- helpers ----------
+function showBanner(msg, kind = 'error') {
+  els.banner.hidden = !msg;
+  els.banner.textContent = msg || '';
+  els.banner.className = 'banner' + (kind === 'info' ? ' info' : '');
+}
+function setProgress(frac, label) {
+  if (frac == null) { els.progress.hidden = true; return; }
+  els.progress.hidden = false;
+  els.progress.querySelector('.bar').style.width = `${Math.round(frac * 100)}%`;
+  els.progress.querySelector('.label').textContent = label || '';
+}
+function fmt(t) { return Number.isFinite(t) ? `${t.toFixed(3)} s` : 'not set'; }
+function setEnabled(enabled) {
+  for (const b of document.querySelectorAll('.step, .set')) b.disabled = !enabled;
+  els.play.disabled = els.speed.disabled = els.timeline.disabled = !enabled;
+  els.estimate.disabled = !enabled || !state.engine.ready;
+  refreshMarksUI();
+}
+function loadReference() {
+  try { return JSON.parse(localStorage.getItem('swinglab.reference') || 'null'); } catch { return null; }
+}
+function saveReference(ref) {
+  state.reference = ref;
+  if (ref) localStorage.setItem('swinglab.reference', JSON.stringify(ref)); else localStorage.removeItem('swinglab.reference');
+  renderReference();
+}
+function renderReference() {
+  const r = state.reference;
+  els.refReadout.textContent = r ? `Good shot: ${r.backswing.toFixed(2)} s back, ${r.downswing.toFixed(2)} s down, ${formatRatio(r.ratio)} (${r.name || 'saved clip'})` : 'No reference saved yet.';
+  els.clearRef.hidden = !r;
+}
+
+// ---------- engine ----------
+async function initEngine() {
+  try {
+    const info = await state.engine.load({ numPoses: 2 });
+    els.engineStatus.textContent = 'Pose engine ready (on device)';
+    els.engineStatus.className = 'pill pill-ok';
+    els.engineInfo.textContent = `${info.package}, ${info.model}, ${info.runningMode} mode, up to ${info.numPoses} people, ${info.delegate}`;
+    if (state.clip) els.estimate.disabled = false;
+  } catch (e) {
+    state.engineError = e;
+    els.engineStatus.textContent = 'Pose engine unavailable';
+    els.engineStatus.className = 'pill pill-bad';
+    showBanner(e.message);
+  }
+}
+
+// ---------- clip lifecycle ----------
+function resetForNewClip() {
+  // Clear old marks, overlays, measurements and the previous object URL.
+  if (state.clip?.url) URL.revokeObjectURL(state.clip.url);
+  state.clip = null;
+  state.marks = { takeaway: NaN, top: NaN, impact: NaN };
+  state.markSource = { takeaway: null, top: null, impact: null };
+  state.estimates = null;
+  state.scan = null;
+  state.scanSamples = null;
+  state.analysis = null;
+  state.frameStep = 1 / 30;
+  els.overlay.getContext('2d').clearRect(0, 0, els.overlay.width, els.overlay.height);
+  els.ticks.innerHTML = '';
+  els.useEstimates.hidden = true;
+  els.estimateNote.textContent = '';
+  els.fps.textContent = '';
+  els.checks.innerHTML = '<li class="muted">Run the analysis to see checks.</li>';
+  els.feedback.className = 'feedback muted';
+  els.feedback.textContent = 'Waiting for an analysis.';
+  els.mDtl.hidden = els.mFaceon.hidden = true;
+  els.mNone.hidden = false;
+  els.tFlags.textContent = '';
+  for (const fig of els.frames.querySelectorAll('.frame')) {
+    const c = fig.querySelector('canvas');
+    c.width = 16; c.height = 9;
+    c.getContext('2d').clearRect(0, 0, 16, 9);
+    fig.querySelector('.neighbors').innerHTML = '';
+  }
+  showBanner('');
+  renderTempo();
+  refreshMarksUI();
+}
+
+async function onFileChosen(file) {
+  if (!file) return;
+  state.busy = true;
+  resetForNewClip();
+  const token = ++state.clipToken;
+  els.video.removeAttribute('src');
+  els.video.load();
+  try {
+    const clip = await loadClip(els.video, file);
+    if (token !== state.clipToken) { URL.revokeObjectURL(clip.url); return; }
+    state.clip = clip;
+    els.stageEmpty.hidden = true;
+    els.overlay.width = clip.width; els.overlay.height = clip.height;
+    els.timeline.max = clip.duration;
+    els.clipInfo.textContent = `${clip.name} · ${clip.width}×${clip.height} · ${clip.duration.toFixed(2)} s · ${(clip.size / 1e6).toFixed(1)} MB`;
+    setEnabled(true);
+    // Playback scan: frame timing, blank/still detection, camera steadiness hint.
+    setProgress(0, 'Reading the clip…');
+    const { samples } = await scanClip(els.video, { onProgress: (f) => setProgress(f, 'Reading the clip…'), shouldAbort: () => token !== state.clipToken });
+    if (token !== state.clipToken) return;
+    state.scanSamples = samples;
+    state.scan = analyzeScan(samples, { width: SCAN_W, height: SCAN_H });
+    if (Number.isFinite(state.scan.fps) && state.scan.fps > 5 && state.scan.fps < 240) {
+      state.frameStep = 1 / state.scan.fps;
+      els.fps.textContent = `~${state.scan.fps.toFixed(1)} fps from frame timing`;
+      for (const b of document.querySelectorAll('.step')) {
+        if (Math.abs(Number(b.dataset.step)) > 0.01) b.dataset.step = (Math.sign(Number(b.dataset.step)) * state.frameStep).toFixed(5);
+      }
+    }
+    setProgress(null);
+    if (state.scan.blank || state.scan.still) {
+      showBanner(state.scan.reasons.join('\n'));
+      setEnabled(false);
+      els.timeline.disabled = false; els.play.disabled = false;
+    } else if (state.scan.warnings.length) {
+      showBanner(state.scan.warnings.join('\n'), 'info');
+    }
+    els.video.playbackRate = Number(els.speed.value);
+    updateTimeUI();
+  } catch (e) {
+    if (token !== state.clipToken) return;
+    setProgress(null);
+    showBanner(e.message);
+    els.stageEmpty.hidden = false;
+    els.clipInfo.textContent = '';
+    setEnabled(false);
+  } finally {
+    state.busy = false;
+  }
+}
+
+// ---------- transport ----------
+function updateTimeUI() {
+  const t = els.video.currentTime || 0;
+  els.time.textContent = `${t.toFixed(3)} s`;
+  if (document.activeElement !== els.timeline) els.timeline.value = t;
+  els.play.textContent = els.video.paused ? 'Play' : 'Pause';
+  drawOverlayForTime(t);
+}
+els.video.addEventListener('timeupdate', updateTimeUI);
+els.video.addEventListener('seeked', updateTimeUI);
+els.video.addEventListener('play', updateTimeUI);
+els.video.addEventListener('pause', updateTimeUI);
+els.video.addEventListener('ended', updateTimeUI);
+els.play.addEventListener('click', () => { if (els.video.paused) { els.video.playbackRate = Number(els.speed.value); els.video.play(); } else els.video.pause(); });
+els.speed.addEventListener('change', () => { els.video.playbackRate = Number(els.speed.value); });
+els.timeline.addEventListener('input', () => { els.video.pause(); els.video.currentTime = Number(els.timeline.value); });
+for (const b of document.querySelectorAll('.step')) {
+  b.addEventListener('click', async () => {
+    els.video.pause();
+    await seekTo(els.video, els.video.currentTime + Number(b.dataset.step)).catch((e) => showBanner(e.message));
+    updateTimeUI();
+  });
+}
+
+// ---------- marks ----------
+function refreshMarksUI() {
+  for (const m of MARKS) {
+    $(`mv-${m}`).textContent = fmt(state.marks[m]);
+    const src = state.markSource[m];
+    const el = $(`ms-${m}`);
+    el.textContent = src === 'user' ? 'user-selected' : src === 'ai' ? 'AI estimate (accepted)' : '';
+    el.className = 'mark-src' + (src === 'ai' ? ' ai' : '');
+    document.querySelector(`.go[data-mark=${m}]`).disabled = !Number.isFinite(state.marks[m]);
+  }
+  els.analyze.disabled = !(state.clip && state.engine.ready && validateMarks(state.marks, state.clip.duration).ok && !state.scan?.blank && !state.scan?.still);
+  els.saveRef.disabled = !tempo(state.marks).ok;
+  renderTicks();
+  renderTempo();
+}
+function renderTicks() {
+  els.ticks.innerHTML = '';
+  if (!state.clip) return;
+  const add = (t, cls, title) => {
+    if (!Number.isFinite(t)) return;
+    const d = document.createElement('div');
+    d.className = `tick ${cls}`;
+    d.style.left = `${(t / state.clip.duration) * 100}%`;
+    d.title = title;
+    els.ticks.appendChild(d);
+  };
+  for (const m of MARKS) add(state.marks[m], 'user', `${m} (${state.markSource[m] || 'user'})`);
+  if (state.estimates) for (const m of MARKS) add(state.estimates[m], 'ai', `AI estimate: ${m}`);
+}
+function renderTempo() {
+  const r = tempo(state.marks);
+  els.tBack.textContent = Number.isFinite(r.backswing) ? `${r.backswing.toFixed(3)} s` : '–';
+  els.tDown.textContent = Number.isFinite(r.downswing) ? `${r.downswing.toFixed(3)} s` : '–';
+  els.tRatio.textContent = formatRatio(r.ratio);
+  const allSet = MARKS.every((m) => Number.isFinite(state.marks[m]));
+  els.tErrors.textContent = allSet ? r.errors.join('\n') : '';
+  const flags = [];
+  if (state.scan?.intervalCV > THRESHOLDS.FRAME_INTERVAL_CV_MAX) flags.push('Frame timing varies in this clip; these are file timestamps and may not be real time.');
+  if (state.clip && r.ok) flags.push('Times are video timestamps from the file, not a stopwatch.');
+  els.tFlags.textContent = flags.join(' ');
+}
+for (const b of document.querySelectorAll('.set')) {
+  b.addEventListener('click', () => {
+    const m = b.dataset.mark;
+    state.marks[m] = els.video.currentTime;
+    state.markSource[m] = 'user';
+    state.analysis = null;
+    refreshMarksUI();
+  });
+}
+for (const b of document.querySelectorAll('.go')) {
+  b.addEventListener('click', async () => {
+    els.video.pause();
+    await seekTo(els.video, state.marks[b.dataset.mark]).catch((e) => showBanner(e.message));
+    updateTimeUI();
+  });
+}
+els.view.addEventListener('change', () => { els.targetWrap.hidden = els.view.value !== 'faceon'; state.analysis = null; });
+els.saveRef.addEventListener('click', () => {
+  const r = tempo(state.marks);
+  if (r.ok) saveReference({ backswing: r.backswing, downswing: r.downswing, ratio: r.ratio, name: state.clip?.name, savedAt: new Date().toISOString() });
+});
+els.clearRef.addEventListener('click', () => saveReference(null));
+renderReference();
+
+// ---------- overlay on the main stage ----------
+function drawOverlayForTime(t) {
+  const ctx = els.overlay.getContext('2d');
+  ctx.clearRect(0, 0, els.overlay.width, els.overlay.height);
+  if (!state.analysis) return;
+  for (const m of MARKS) {
+    for (const f of state.analysis.frames[m] || []) {
+      if (Math.abs(f.actual - t) < 0.012) {
+        f.poses.forEach((p, i) => drawPose(ctx, p, { dim: i > 0, radius: Math.max(3, els.overlay.width / 240) }));
+        return;
+      }
+    }
+  }
+}
+
+// ---------- AI estimates ----------
+els.estimate.addEventListener('click', async () => {
+  if (!state.clip || !state.engine.ready || state.busy) return;
+  state.busy = true;
+  const token = state.clipToken;
+  const video = els.video;
+  const canvas = document.createElement('canvas');
+  const step = Math.max(2 * state.frameStep, state.clip.duration / 80);
+  const samples = [];
+  try {
+    video.pause();
+    for (let t = 0; t <= state.clip.duration; t += step) {
+      if (token !== state.clipToken) return;
+      setProgress(t / state.clip.duration, 'Estimating marks (AI)…');
+      const { actual } = await decodeFrame(video, t, canvas);
+      const { poses } = state.engine.detect(canvas);
+      const p = poses[0];
+      const okVis = p && p[LM.LEFT_WRIST].visibility > 0.5 && p[LM.RIGHT_WRIST].visibility > 0.5;
+      samples.push({ t: actual, wrist: okVis ? midpoint(p[LM.LEFT_WRIST], p[LM.RIGHT_WRIST]) : null });
+    }
+    const est = estimateMarks(samples, state.clip.height);
+    if (!est.ok) {
+      state.estimates = null;
+      els.estimateNote.textContent = `AI could not estimate: ${est.reasons.join(' ')}`;
+      els.useEstimates.hidden = true;
+    } else {
+      state.estimates = est.marks;
+      els.estimateNote.textContent = `AI estimates (not yet used): takeaway ${est.marks.takeaway.toFixed(2)} s, top ${est.marks.top.toFixed(2)} s, impact ${est.marks.impact.toFixed(2)} s. Check them on the frames before accepting.`;
+      els.useEstimates.hidden = false;
+    }
+    renderTicks();
+  } catch (e) {
+    showBanner(e.message);
+  } finally {
+    setProgress(null);
+    state.busy = false;
+    await seekTo(video, 0).catch(() => {});
+    updateTimeUI();
+  }
+});
+els.useEstimates.addEventListener('click', () => {
+  if (!state.estimates) return;
+  for (const m of MARKS) { state.marks[m] = state.estimates[m]; state.markSource[m] = 'ai'; }
+  state.analysis = null;
+  refreshMarksUI();
+});
+
+// ---------- analysis ----------
+els.analyze.addEventListener('click', () => runAnalysis().catch((e) => { setProgress(null); showBanner(e.message); state.busy = false; }));
+
+async function runAnalysis() {
+  if (state.busy || !state.clip || !state.engine.ready) return;
+  const v = validateMarks(state.marks, state.clip.duration);
+  if (!v.ok) { showBanner(v.errors.join('\n')); return; }
+  if (state.scan?.blank || state.scan?.still) { showBanner(state.scan.reasons.join('\n')); return; }
+  state.busy = true;
+  showBanner('');
+  const token = state.clipToken;
+  const video = els.video;
+  const { width, height, duration } = state.clip;
+  const view = els.view.value;
+  const canvas = document.createElement('canvas');
+  const scratch = document.createElement('canvas');
+  video.pause();
+  const offsets = [-THRESHOLDS.NEIGHBOR_OFFSET_S, 0, THRESHOLDS.NEIGHBOR_OFFSET_S];
+  const frames = { takeaway: [], top: [], impact: [] };
+  const lum = {};
+  let n = 0;
+  for (const m of MARKS) {
+    for (const off of offsets) {
+      if (token !== state.clipToken) return;
+      setProgress(n++ / 9, `Decoding and tracking ${m} frame (${off >= 0 ? '+' : ''}${Math.round(off * 1000)} ms)…`);
+      const t = Math.min(duration, Math.max(0, state.marks[m] + off));
+      const { actual } = await decodeFrame(video, t, canvas);
+      const { poses } = state.engine.detect(canvas);
+      const bmp = await createImageBitmap(canvas);
+      frames[m].push({ offset: off, requested: t, actual, poses, bitmap: bmp });
+      if (off === 0) lum[m] = sampleLuminance(video, scratch);
+    }
+  }
+  setProgress(null);
+  if (token !== state.clipToken) return;
+
+  // ----- checks -----
+  const checks = [];
+  const add = (status, text) => checks.push({ status, text });
+  const markChecks = {};
+  for (const m of MARKS) {
+    markChecks[m] = checkMarkFrames(frames[m], width, height);
+    if (markChecks[m].ok) add('ok', `${cap(m)} frame: one golfer tracked with all key points visible (≥ ${THRESHOLDS.VISIBILITY_MIN}) here and in ${markChecks[m].neighborsOk} nearby frame(s).`);
+    else for (const r of markChecks[m].reasons) add('fail', `${cap(m)} frame: ${r}`);
+  }
+  const allMarksOk = MARKS.every((m) => markChecks[m].ok);
+  const P = {};
+  for (const m of MARKS) P[m] = markChecks[m].primary;
+  let shape = null, viewFit = null, drift = null, stance = null, stillGolfer = null;
+  if (allMarksOk) {
+    const sameOrder = state.marks.takeaway < state.marks.top && state.marks.top < state.marks.impact;
+    add(sameOrder ? 'ok' : 'fail', 'Marks are in order: takeaway < top < impact.');
+    stillGolfer = wristMotionFrac(P.takeaway, P.top, P.impact, height);
+    if (stillGolfer < THRESHOLDS.STILL_WRIST_MOTION_FRAC) add('fail', `The hands barely move between the marks (${(stillGolfer * 100).toFixed(1)}% of frame height). This may be a still clip or the marks are wrong.`);
+    else add('ok', `The hands move ${(stillGolfer * 100).toFixed(0)}% of the frame height across the marks.`);
+    shape = checkSwingShape(P.takeaway, P.top, P.impact);
+    if (shape.ok) add('ok', 'Hands rise toward the shoulders or above at the top and come back down near impact.');
+    else for (const r of shape.reasons) add('fail', r);
+    viewFit = checkViewFit(P.takeaway, view);
+    if (viewFit.ok) add('ok', `Body orientation fits the ${view === 'dtl' ? 'down-the-line' : 'face-on'} view (shoulder separation ${viewFit.ratio.toFixed(2)}× torso length).`);
+    else for (const r of viewFit.reasons) add('fail', r);
+    drift = checkAnkleDrift(P.takeaway, P.impact, height);
+    if (drift.ok) add('ok', `Camera and feet look steady (ankle midpoint moved ${(drift.driftFrac * 100).toFixed(1)}% of frame height).`);
+    else for (const r of drift.reasons) add('warn', r);
+    if (view === 'faceon') {
+      stance = checkStance(P.takeaway, width);
+      if (stance.ok) add('ok', `Feet are well separated on screen (${stance.stancePx.toFixed(0)} px).`);
+      else for (const r of stance.reasons) add('fail', r);
+    }
+  }
+  const border = borderDiff(lum.takeaway, lum.impact, SCAN_W, SCAN_H);
+  if (border > THRESHOLDS.BORDER_MOTION_MAX) add('warn', `The frame edges changed between takeaway and impact (${border.toFixed(1)}/255). The camera may have moved.`);
+  else add('ok', `Frame edges stayed similar between takeaway and impact (${border.toFixed(1)}/255), consistent with a fixed camera.`);
+  if (state.scan) {
+    if (state.scan.intervalCV > THRESHOLDS.FRAME_INTERVAL_CV_MAX) add('warn', `Frame timing varies (interval spread ${(state.scan.intervalCV * 100).toFixed(0)}%). Speed may not be constant; tempo times are file timestamps.`);
+    else if (Number.isFinite(state.scan.intervalCV)) add('ok', `Frame timing is regular (~${state.scan.fps.toFixed(1)} fps, spread ${(state.scan.intervalCV * 100).toFixed(0)}%). Playback speed treated as constant.`);
+  }
+  for (const m of MARKS) add('ok', `${cap(m)} mark at ${state.marks[m].toFixed(3)} s is ${state.markSource[m] === 'ai' ? 'an AI estimate you accepted' : 'user-selected'}; frame decoded at ${frames[m][1].actual.toFixed(3)} s.`);
+
+  const hardFail = checks.some((c) => c.status === 'fail');
+
+  // ----- measurements -----
+  const tempoResult = tempo(state.marks);
+  let tilt = null, hip = null;
+  if (allMarksOk && !hardFail) {
+    const good = (m) => frames[m].map((f, i) => ({ f, ok: i === 1 || (f.poses.length && checkMarkFrames([{ offset: 0, poses: f.poses }, { offset: 1, poses: f.poses }], width, height).ok) })).filter((x) => x.ok).map((x) => x.f.poses[0]);
+    if (view === 'dtl') {
+      tilt = torsoTiltChange(good('takeaway'), good('impact'));
+    } else {
+      const sets = good('takeaway').flatMap((a) => good('top').map((b) => hipShiftFromLandmarks(a, b).percent)).filter(Number.isFinite);
+      const main = hipShiftFromLandmarks(P.takeaway, P.top);
+      const spread = sets.length ? Math.max(...sets) - Math.min(...sets) : NaN;
+      hip = { ...main, spread, reliable: Number.isFinite(spread) && spread <= 10, relative: hipShiftRelativeToTarget(main.screenDirection, els.target.value) };
+    }
+  }
+  state.analysis = { frames, checks, tempoResult, tilt, hip, view, hardFail };
+
+  renderChecks(checks);
+  renderFrames(frames, markChecks);
+  renderMeasurements(view, tilt, hip);
+  if (hardFail) {
+    els.feedback.className = 'feedback';
+    els.feedback.innerHTML = `<div class="box withheld"><span class="label">No suggestion</span><p>The checks above did not pass, so no coaching suggestion is given. Fix the marks using the frames, or refilm a clearer clip: fixed camera at hand height, good light, only you in frame, head, hands and feet visible, one full swing at normal speed.</p></div>`;
+  } else {
+    renderFeedback(buildFeedback({ view, tempoResult, tilt, hip, targetOnScreen: els.target.value, reference: state.reference, warnings: checks.filter((c) => c.status === 'warn').map((c) => c.text) }));
+  }
+  state.busy = false;
+  await seekTo(video, state.marks.takeaway).catch(() => {});
+  updateTimeUI();
+}
+
+function cap(s) { return s[0].toUpperCase() + s.slice(1); }
+
+function renderChecks(checks) {
+  els.checks.innerHTML = '';
+  for (const c of checks) {
+    const li = document.createElement('li');
+    li.className = c.status;
+    li.textContent = `${c.status === 'ok' ? '✓' : c.status === 'warn' ? '!' : '✗'} ${c.text}`;
+    els.checks.appendChild(li);
+  }
+}
+
+function renderFrames(frames, markChecks) {
+  for (const fig of els.frames.querySelectorAll('.frame')) {
+    const m = fig.dataset.mark;
+    const list = frames[m];
+    const center = list.find((f) => f.offset === 0);
+    const c = fig.querySelector('canvas');
+    paintFrame(c, center, markChecks[m].ok);
+    fig.querySelector('figcaption').textContent = `${cap(m)} · ${center.actual.toFixed(3)} s · ${center.poses.length} pose(s) · ${markChecks[m].ok ? 'tracking OK' : 'tracking NOT reliable'}`;
+    const nb = fig.querySelector('.neighbors');
+    nb.innerHTML = '';
+    for (const f of list.filter((x) => x.offset !== 0)) {
+      const wrap = document.createElement('div');
+      const cc = document.createElement('canvas');
+      paintFrame(cc, f, f.poses.length > 0);
+      const lab = document.createElement('span');
+      lab.textContent = `${f.offset > 0 ? '+' : ''}${Math.round(f.offset * 1000)} ms · ${f.actual.toFixed(3)} s`;
+      wrap.append(cc, lab);
+      nb.appendChild(wrap);
+    }
+  }
+}
+function paintFrame(canvas, f, ok) {
+  canvas.width = f.bitmap.width; canvas.height = f.bitmap.height;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(f.bitmap, 0, 0);
+  f.poses.forEach((p, i) => drawPose(ctx, p, { dim: i > 0 || !ok, radius: Math.max(3, canvas.width / 240) }));
+}
+
+function renderMeasurements(view, tilt, hip) {
+  els.mNone.hidden = !!(tilt || hip);
+  els.mDtl.hidden = !tilt;
+  els.mFaceon.hidden = !hip;
+  if (tilt) {
+    $('m-tilt-a').textContent = Number.isFinite(tilt.takeaway) ? `${tilt.takeaway.toFixed(1)}°` : 'n/a';
+    $('m-tilt-b').textContent = Number.isFinite(tilt.impact) ? `${tilt.impact.toFixed(1)}°` : 'n/a';
+    $('m-tilt-d').textContent = Number.isFinite(tilt.change) ? `${tilt.change > 0 ? '+' : ''}${tilt.change.toFixed(1)}°` : 'n/a';
+    $('m-tilt-s').textContent = Number.isFinite(tilt.spread) ? `${tilt.spread.toFixed(1)}° ${tilt.reliable ? '(reliable)' : '(too wide, tip withheld)'}` : 'n/a';
+  }
+  if (hip) {
+    $('m-hip-px').textContent = `${hip.shiftPx > 0 ? '+' : ''}${hip.shiftPx.toFixed(0)} px`;
+    $('m-hip-st').textContent = `${hip.stancePx.toFixed(0)} px`;
+    $('m-hip-pct').textContent = Number.isFinite(hip.percent) ? `${hip.percent > 0 ? '+' : ''}${hip.percent.toFixed(0)}% (spread ${Number.isFinite(hip.spread) ? hip.spread.toFixed(0) : '?'} pts)` : 'n/a';
+    $('m-hip-dir').textContent = `${hip.screenDirection} on screen · ${hip.relative}`;
+  }
+  if (!tilt && !hip) els.mNone.textContent = 'Measurements are withheld because a check failed. See the checks and frames above.';
+}
+
+function renderFeedback(fb) {
+  els.feedback.className = 'feedback';
+  const src = (fb.sources || []).map((s) => `<code>${s}</code>`).join(' ');
+  els.feedback.innerHTML = `
+    <h3>${esc(fb.title)}</h3>
+    ${fb.measurement ? `<div class="box"><span class="label">Measured in this clip</span><p>${esc(fb.measurement)}</p><p class="small muted">Supporting frames: ${(fb.frames || []).join(', ')} (see section 5).</p></div>` : ''}
+    ${fb.explain ? `<div class="box"><span class="label">What might explain it</span><p>${esc(fb.explain)}</p></div>` : ''}
+    ${fb.idea ? `<div class="box"><span class="label">Coaching idea (not a measurement)</span><p>${esc(fb.idea)}</p><p class="small muted">Sources: ${src} in SOURCES.md</p></div>` : ''}
+    ${fb.practice ? `<div class="box"><span class="label">Try this</span><p>${esc(fb.practice)}</p></div>` : ''}
+    ${fb.check ? `<div class="box"><span class="label">Check on your next swing</span><p>${esc(fb.check)}</p></div>` : ''}
+    ${fb.withheld?.length ? `<div class="box withheld"><span class="label">Withheld</span><ul>${fb.withheld.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    ${fb.warnings?.length ? `<div class="box withheld"><span class="label">Warnings</span><ul>${fb.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+    <div class="box"><span class="label">Limits</span><ul>${fb.caveats.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`;
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+// ---------- wire up ----------
+els.file.addEventListener('change', () => onFileChosen(els.file.files[0]));
+els.targetWrap.hidden = els.view.value !== 'faceon';
+setEnabled(false);
+initEngine();

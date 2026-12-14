@@ -1,0 +1,23 @@
+{
+  "name": "swing-lab",
+  "version": "1.0.0",
+  "description": "Swing Lab: on-device golf swing measurements from a short video, using MediaPipe Pose Landmarker.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "start": "node server.mjs",
+    "test": "npm run test:unit && npm run test:browser",
+    "test:unit": "node --test tests/measure.test.mjs tests/feedback.test.mjs",
+    "test:fixtures": "node tests/make-fixtures.mjs",
+    "test:browser": "node tests/make-fixtures.mjs && node --test tests/browser.test.mjs"
+  },
+  "engines": { "node": ">=20" },
+  "devDependencies": {
+    "playwright": "*"
+  },
+  "swingLab": {
+    "mediapipeTasksVision": "1.4.0",
+    "poseModelUrl": "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+  }
+}

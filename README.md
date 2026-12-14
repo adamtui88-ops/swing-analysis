@@ -1,0 +1,135 @@
+# Swing Lab
+
+A small website that opens a short video of your golf swing, tracks your body
+on the actual decoded frames with Google's MediaPipe Pose Landmarker (fully
+on-device), and gives feedback grounded in measurements of that clip.
+
+Nothing is uploaded. The clip and all body points stay in your browser.
+
+## Run it
+
+Requires Node.js 20 or newer. No `npm install` is needed to run the app.
+
+```bash
+npm run setup     # one time: fetches @mediapipe/tasks-vision 1.4.0 and the Pose Landmarker Lite model
+npm start         # serves http://127.0.0.1:8787/
+```
+
+Open http://127.0.0.1:8787/ in Chrome, Edge, Firefox or Safari.
+
+`npm run setup` downloads from the official hosts only
+(registry.npmjs.org for the pinned package, with sha512 integrity checked
+against the registry; storage.googleapis.com/mediapipe-models for the model)
+and writes `public/vendor/manifest.json` with every file's SHA-256. After that
+the app works offline.
+
+## Use it
+
+1. Film one full swing (see the guide inside the app):
+   fixed camera at hand height, level, good light, normal speed (not slow-mo),
+   head, hands and feet in view, only you in frame, 2 to 10 seconds, MP4 or WebM.
+   Default view is **down the line**: camera behind you on a line parallel to the
+   target line through your hands. **Face-on** is a separate view (camera square to
+   your chest); for face-on, tell the app which way the target is on screen.
+2. Open the clip. The app plays it once to read frame timing and to reject blank
+   or still clips, then shows the timeline.
+3. Replay at 1×, ½ or ¼ speed, step by one frame or 5 ms, and press **Set** on:
+   - **Takeaway**: last still frame before the club moves
+   - **Top**: the frame where the club changes direction
+   - **Impact**: the closest visible frame to the ball
+   Marks must be in order. Tempo updates live as you set them.
+   Optional: **Estimate marks with AI** samples the clip and proposes marks; they
+   are drawn as amber ticks and are never used until you press **Use AI estimates**.
+   The source of every mark (user-selected or accepted AI estimate) is shown.
+4. Press **Analyze these marks**. For each mark the app seeks, waits for the seek
+   to finish, decodes the frame and the frames about 33 ms either side, runs Pose
+   Landmarker in IMAGE mode with up to two people, converts normalized
+   coordinates to pixels using the video's real width and height, and draws the
+   joints on those frames so you can check and re-mark.
+5. Read the checks, the measurements, and the one thing to try.
+
+## What is measured
+
+- **Tempo** (video time): backswing = top − takeaway; downswing = impact − top;
+  tempo = backswing ÷ downswing. Zero and reversed intervals are refused. Times are
+  file timestamps; if frame timing varies (slow-motion section, dropped frames)
+  the app flags it. Save one shot you struck well and later clips are compared with it.
+- **Down the line: torso tilt from vertical.** Shoulder midpoint and hip midpoint
+  in pixels (y down): `atan2(|shoulderMidX − hipMidX|, hipMidY − shoulderMidY)` in
+  degrees. The median over the mark frame and its two neighbours at takeaway is
+  compared with the median near impact. If nearby estimates span more than 10°,
+  the tip is withheld.
+- **Face-on: hip shift.** Horizontal hip-midpoint movement from takeaway to top,
+  divided by the ankle separation at takeaway, × 100 = % of stance width, with the
+  on-screen direction and, once you say where the target is, "toward" or "away
+  from" the target. This is visible movement of tracked points, not foot pressure.
+
+## Quality checks (thresholds in `public/js/measure.js`, `THRESHOLDS`)
+
+| Check | Rule |
+|---|---|
+| Blank clip | luminance standard deviation across sampled frames < 4 (0–255) |
+| Still clip | max mean-abs luminance change between samples ~0.5 s apart < 1.5 |
+| Hands barely move | wrist midpoint moves < 3% of frame height across the three marks |
+| One clearly visible golfer | a second pose with all key points ≥ 0.60 visible and ≥ 25% of frame height = "multiple people" |
+| Tiny subject | nose-to-ankle span < 30% of frame height |
+| Key points | nose, shoulders, hips, ankles inside the frame with visibility ≥ 0.60 on the mark frame and on at least one neighbour (±33 ms) |
+| Swing shape | at the top the wrist midpoint is at least 15% of torso length higher than at takeaway and within 25% of torso length of shoulder height or above; near impact it has dropped and sits within 60% of torso length of hip height |
+| View fit | shoulder x-separation ÷ torso length ≤ 0.55 for down the line, ≥ 0.75 for face-on |
+| Stance (face-on) | ankle separation ≥ 8% of frame width |
+| Steady camera / planted feet | ankle midpoint drift takeaway→impact ≤ 5% of frame height; frame-border luminance change ≤ 12/255 |
+| Constant speed | coefficient of variation of presented-frame intervals ≤ 0.35 |
+
+Any failed check withholds measurements and the coaching suggestion and asks for a
+clearer clip. These thresholds are quality gates only; they never change the arithmetic.
+If you change one, update the matching unit test in `tests/measure.test.mjs`.
+
+## Tests
+
+```bash
+npm run test:unit      # pure math and feedback gating (node:test, no browser)
+npm run test:browser   # real app + real MediaPipe detections in headless Chromium (needs ffmpeg and Playwright)
+npm test               # both
+```
+
+The browser suite generates synthetic clips with ffmpeg in `tests/fixtures/`
+(blank, moving rectangle, a still photo of a person, the same photo panning).
+Fixtures are never served by the app. Real swing tests need real swing videos;
+see "Pending" below.
+
+## Project layout
+
+```
+server.mjs              tiny static server (no dependencies)
+scripts/setup.mjs       fetches and verifies the MediaPipe package and model
+public/index.html       the app
+public/styles.css
+public/js/app.js        UI and analysis flow
+public/js/measure.js    all math and quality checks (pure, unit-tested)
+public/js/pose.js       Pose Landmarker wrapper and overlay drawing
+public/js/video.js      file loading, exact seeks, frame decoding, playback scan
+public/js/feedback.js   turns measurements into one hedged suggestion
+public/vendor/          generated by setup (ignored by git)
+tests/                  unit tests, fixture generator, browser tests
+SOURCES.md              sources and which cue each supports
+```
+
+## Limitations
+
+- One 2D camera: perspective, lens distortion, camera height/alignment and a few
+  pixels of tracking error can create or hide small changes. Compare three slow half
+  swings from the same spot before concluding anything.
+- No clubface, club path, ball flight, speed, 3D rotation, force or injury claims.
+- Pose Landmarker Lite is the smallest model; fast arm motion near impact can blur
+  and lower visibility. The app rejects such frames rather than guessing.
+- Times are video timestamps. A slow-motion recording stretches them; ratios stay
+  comparable within one clip but absolute times are not real time.
+- The AI mark estimator is a simple wrist-trajectory heuristic. Always check its
+  marks on the frames; the UI keeps them separate until you accept them.
+- MP4 (H.264) decoding depends on the browser build. The open-source Chromium used in
+  the automated tests plays WebM only; everyday Chrome, Edge, Safari and Firefox play MP4.
+
+## Pending
+
+- Real swing clips (down the line and face-on) from the user to verify the full
+  path end to end with real detections, and to check each number against its frames.

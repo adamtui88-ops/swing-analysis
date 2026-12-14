@@ -1,0 +1,213 @@
+// End-to-end tests in headless Chromium against the real app, real MediaPipe
+// runtime and real detections. Requires: npm run setup (vendor files) and the
+// fixtures from tests/make-fixtures.mjs. Uses the pre-installed Playwright.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer } from '../server.mjs';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const FIX = join(dirname(fileURLToPath(import.meta.url)), 'fixtures');
+const fx = (n) => join(FIX, n);
+
+let server, browser, page, base;
+const errors = [];
+
+before(async () => {
+  server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch();
+  page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto(base + '/');
+  await page.waitForFunction(() => /ready|unavailable/.test(document.getElementById('engine-status').textContent), null, { timeout: 60000 });
+});
+after(async () => { await browser?.close(); server?.close(); });
+
+const bannerText = () => page.evaluate(() => (document.getElementById('banner').hidden ? '' : document.getElementById('banner').textContent));
+const waitScanDone = () => page.waitForFunction(() => document.getElementById('progress').hidden && window.__swingLab.busy === false, null, { timeout: 30000 });
+async function openClip(name) {
+  await page.setInputFiles('#file', fx(name));
+  await page.waitForFunction(() => window.__swingLab.clip !== null || !document.getElementById('banner').hidden, null, { timeout: 20000 });
+  await waitScanDone();
+}
+async function setMark(mark, t) {
+  await page.evaluate(async ({ mark, t }) => {
+    const v = document.getElementById('video');
+    v.pause();
+    await new Promise((res) => { const h = () => { v.removeEventListener('seeked', h); res(); }; v.addEventListener('seeked', h); v.currentTime = t; });
+    document.querySelector(`.set[data-mark=${mark}]`).click();
+  }, { mark, t });
+}
+const text = (sel) => page.locator(sel).innerText();
+const checksText = () => page.evaluate(() => [...document.querySelectorAll('#checks li')].map((li) => li.className + ' | ' + li.textContent));
+
+test('engine loads from local files and reports package, model and IMAGE mode', async () => {
+  assert.match(await text('#engine-status'), /ready/);
+  const info = await text('#engine-info');
+  assert.match(info, /@mediapipe\/tasks-vision 1\.4\.0/);
+  assert.match(info, /pose_landmarker_lite/);
+  assert.match(info, /IMAGE mode, up to 2 people/);
+  assert.equal(await bannerText(), '');
+});
+
+test('a blank clip is rejected and analysis stays disabled', async () => {
+  await openClip('blank.webm');
+  assert.match(await bannerText(), /blank/i);
+  assert.equal(await page.locator('#analyze').isDisabled(), true);
+  const scan = await page.evaluate(() => ({ blank: window.__swingLab.scan.blank, n: window.__swingLab.scanSamples.length }));
+  assert.equal(scan.blank, true);
+  assert.ok(scan.n > 10, 'frames were sampled during the scan');
+});
+
+test('a still clip of a real person is rejected because nothing moves', async () => {
+  await openClip('still.webm');
+  assert.match(await bannerText(), /Nothing moves/);
+  const scan = await page.evaluate(() => ({ still: window.__swingLab.scan.still, blank: window.__swingLab.scan.blank, maxDiff: window.__swingLab.scan.maxDiff }));
+  assert.equal(scan.still, true);
+  assert.equal(scan.blank, false);
+  assert.equal(await page.locator('#analyze').isDisabled(), true);
+});
+
+test('a moving clip with no person fails the tracking checks with real detections', async () => {
+  await openClip('shape.webm');
+  assert.equal(await bannerText(), '');
+  await setMark('takeaway', 0.4);
+  await setMark('top', 1.5);
+  await setMark('impact', 2.5);
+  assert.equal(await page.locator('#analyze').isDisabled(), false);
+  await page.click('#analyze');
+  await page.waitForFunction(() => window.__swingLab.analysis !== null, null, { timeout: 60000 });
+  const checks = await checksText();
+  assert.ok(checks.some((c) => /^fail/.test(c) && /No person detected/.test(c)), checks.join('\n'));
+  assert.match(await text('#feedback'), /No suggestion/i);
+  assert.match(await text('#measure-none'), /withheld/);
+});
+
+test('invalid marks are reported and block analysis', async () => {
+  await setMark('takeaway', 2.0);
+  await setMark('top', 1.0);
+  await setMark('impact', 0.5);
+  assert.equal(await page.locator('#analyze').isDisabled(), true);
+  assert.match(await text('#t-errors'), /top mark must come after/);
+  assert.equal(await text('#t-ratio'), 'n/a');
+});
+
+test('tempo updates live from marks and one frame changes the ratio', async () => {
+  await setMark('takeaway', 0.0);
+  await setMark('top', 0.9);
+  await setMark('impact', 1.2);
+  const marks = await page.evaluate(() => ({ ...window.__swingLab.marks }));
+  // The browser snaps currentTime to decodable frames; check the displayed arithmetic matches the stored marks.
+  const r = await page.evaluate(() => [document.getElementById('t-back').textContent, document.getElementById('t-down').textContent, document.getElementById('t-ratio').textContent]);
+  assert.equal(r[0], `${(marks.top - marks.takeaway).toFixed(3)} s`);
+  assert.equal(r[1], `${(marks.impact - marks.top).toFixed(3)} s`);
+  assert.equal(r[2], `${((marks.top - marks.takeaway) / (marks.impact - marks.top)).toFixed(2)}:1`);
+  assert.match(await text('#ms-impact'), /user-selected/);
+  await setMark('impact', 1.4);
+  const r2 = await text('#t-ratio');
+  assert.notEqual(r2, r[2]);
+  await page.click('#save-ref');
+  assert.match(await text('#ref-readout'), /Good shot/);
+});
+
+test('a real person who moves but never swings: tracked on decoded frames, swing-shape checks fail', async () => {
+  await openClip('person-pan.webm');
+  // The whole picture pans, so the steadiness heuristic must warn (an info banner, not a rejection).
+  assert.match(await bannerText(), /camera may not be steady/);
+  assert.deepEqual(await page.evaluate(() => Object.values(window.__swingLab.marks).map(Number.isFinite)), [false, false, false], 'marks cleared on new clip');
+  await setMark('takeaway', 0.3);
+  await setMark('top', 1.5);
+  await setMark('impact', 2.7);
+  await page.click('#analyze');
+  await page.waitForFunction(() => window.__swingLab.analysis !== null, null, { timeout: 90000 });
+  const a = await page.evaluate(() => {
+    const s = window.__swingLab;
+    const f = s.analysis.frames;
+    const summary = {};
+    for (const m of ['takeaway', 'top', 'impact']) {
+      summary[m] = f[m].map((x) => ({ offset: x.offset, actual: x.actual, poses: x.poses.length, n: x.poses[0]?.length, inFrame: x.poses[0] ? x.poses[0].every((p) => p.x >= 0 && p.x <= s.clip.width && p.y >= 0 && p.y <= s.clip.height) : null, noseVis: x.poses[0]?.[0].visibility, bmp: [x.bitmap.width, x.bitmap.height] }));
+    }
+    return { summary, w: s.clip.width, h: s.clip.height };
+  });
+  assert.equal(a.w, 800); assert.equal(a.h, 600);
+  for (const m of ['takeaway', 'top', 'impact']) {
+    assert.equal(a.summary[m].length, 3);
+    assert.deepEqual(a.summary[m].map((x) => x.offset), [-0.033, 0, 0.033]);
+    const centre = a.summary[m][1];
+    assert.equal(centre.poses, 1, `${m}: exactly one person detected`);
+    assert.equal(centre.n, 33);
+    assert.equal(centre.inFrame, true, `${m}: pixel coordinates inside the 800x600 frame`);
+    assert.ok(centre.noseVis > 0.9);
+    assert.deepEqual(centre.bmp, [800, 600]);
+    assert.ok(a.summary[m][2].actual > a.summary[m][0].actual, 'neighbour frames are distinct decoded times');
+  }
+  const checks = await checksText();
+  assert.ok(checks.some((c) => /^ok/.test(c) && /Takeaway frame: one golfer tracked/.test(c)), checks.join('\n'));
+  // The picture pans upward, so the hands "rise" with it, but they never come back down: a swing-shape check must fail.
+  assert.ok(checks.some((c) => /^fail/.test(c) && /hands do not (rise|come back down)/.test(c)), checks.join('\n'));
+  // The pan also moves the ankles, which the steadiness check must report.
+  assert.ok(checks.some((c) => /^warn/.test(c) && /ankles moved/.test(c)), checks.join('\n'));
+  assert.ok(checks.some((c) => /user-selected/.test(c)));
+  assert.match(await text('#feedback'), /No suggestion/i);
+  // The three frames are painted at the real decoded resolution
+  const dims = await page.evaluate(() => [...document.querySelectorAll('#frames .frame > canvas')].map((c) => [c.width, c.height]));
+  assert.deepEqual(dims, [[800, 600], [800, 600], [800, 600]]);
+  const caps = await page.evaluate(() => [...document.querySelectorAll('#frames figcaption')].map((c) => c.textContent));
+  assert.ok(caps.every((c) => /1 pose\(s\)/.test(c)), caps.join('\n'));
+});
+
+test('AI estimates are kept separate from user marks until accepted', async () => {
+  await page.click('#estimate');
+  await page.waitForFunction(() => document.getElementById('estimate-note').textContent.length > 0 && window.__swingLab.busy === false, null, { timeout: 120000 });
+  const note = await text('#estimate-note');
+  // On a non-swinging person the estimator must not invent a swing; either way the user marks are untouched.
+  assert.match(note, /AI/);
+  const src = await page.evaluate(() => ({ ...window.__swingLab.markSource }));
+  assert.deepEqual(src, { takeaway: 'user', top: 'user', impact: 'user' });
+});
+
+test('replacing the clip clears marks, overlays, measurements and revokes the old object URL', async () => {
+  const oldUrl = await page.evaluate(() => window.__swingLab.clip.url);
+  await openClip('blank.webm');
+  const s = await page.evaluate(async (oldUrl) => {
+    let revoked = false;
+    try { await fetch(oldUrl); } catch { revoked = true; }
+    const canvases = [...document.querySelectorAll('#frames .frame > canvas')].map((c) => [c.width, c.height]);
+    return {
+      revoked,
+      marks: Object.values(window.__swingLab.marks).map(Number.isFinite),
+      analysis: window.__swingLab.analysis,
+      estimates: window.__swingLab.estimates,
+      canvases,
+      checks: document.getElementById('checks').textContent,
+      feedback: document.getElementById('feedback').textContent,
+      ticks: document.querySelectorAll('.tick').length,
+    };
+  }, oldUrl);
+  assert.equal(s.revoked, true, 'old object URL no longer fetchable');
+  assert.deepEqual(s.marks, [false, false, false]);
+  assert.equal(s.analysis, null);
+  assert.equal(s.estimates, null);
+  assert.deepEqual(s.canvases, [[16, 9], [16, 9], [16, 9]]);
+  assert.match(s.checks, /Run the analysis/);
+  assert.match(s.feedback, /Waiting/);
+  assert.equal(s.ticks, 0);
+});
+
+test('a missing model file gives a helpful error', async () => {
+  const p2 = await browser.newPage();
+  await p2.route('**/vendor/models/pose_landmarker_lite.task', (route) => route.fulfill({ status: 404, body: 'missing' }));
+  await p2.goto(base + '/');
+  await p2.waitForFunction(() => /unavailable/.test(document.getElementById('engine-status').textContent), null, { timeout: 30000 });
+  const msg = await p2.evaluate(() => document.getElementById('banner').textContent);
+  assert.match(msg, /npm run setup/);
+  await p2.close();
+});
+
+test('no uncaught page errors during the run', () => {
+  assert.deepEqual(errors, []);
+});

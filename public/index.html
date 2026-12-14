@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Swing Lab</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <h1>Swing Lab</h1>
+      <span class="tag">on-device swing measurements</span>
+    </div>
+    <div id="engine-status" class="pill pill-muted" role="status">Loading pose engine…</div>
+  </header>
+
+  <div id="banner" class="banner" hidden role="alert"></div>
+
+  <main class="layout">
+    <section class="panel" id="panel-setup">
+      <h2>1. Open a clip</h2>
+      <p class="hint">Everything runs in this browser tab. The video and body points never leave this device.</p>
+      <div class="row wrap">
+        <label class="file">
+          <input type="file" id="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov">
+          <span class="btn">Choose MP4 or WebM</span>
+        </label>
+        <label>View
+          <select id="view">
+            <option value="dtl">Down the line (default)</option>
+            <option value="faceon">Face-on</option>
+          </select>
+        </label>
+        <label id="target-wrap" hidden>Target is on screen to the
+          <select id="target">
+            <option value="">choose…</option>
+            <option value="left">left</option>
+            <option value="right">right</option>
+          </select>
+        </label>
+      </div>
+      <div id="clip-info" class="muted small"></div>
+      <details class="guide">
+        <summary>How to film one swing (read this first)</summary>
+        <ul>
+          <li><strong>Fixed camera, hand height.</strong> Use a tripod or prop the phone so the lens is about level with your hands at address. Do not hand-hold or pan.</li>
+          <li><strong>Down the line (default view):</strong> place the camera behind you on a line parallel to the target line that passes through your hands, looking toward the target. Your hands, head and feet must all be in frame.</li>
+          <li><strong>Face-on (separate view):</strong> place the camera square to your chest, level, on a line through the ball, at hand height. Then tell Swing Lab which way the target is on screen.</li>
+          <li><strong>Light and speed:</strong> film in good, even light with nothing moving behind you. Use normal speed, not slow-motion, so timestamps are real time. Keep one swing per clip, 2 to 10 seconds, MP4 or WebM.</li>
+          <li><strong>Only you in frame.</strong> One clearly visible golfer; stand close enough to fill at least a third of the frame height.</li>
+        </ul>
+      </details>
+    </section>
+
+    <section class="panel" id="panel-video">
+      <h2>2. Replay and mark three moments</h2>
+      <div class="stage">
+        <video id="video" playsinline muted preload="auto"></video>
+        <canvas id="overlay" class="overlay"></canvas>
+        <div id="stage-empty" class="stage-empty">Open a clip to begin</div>
+      </div>
+      <div class="controls">
+        <div class="row">
+          <button id="play" class="btn" disabled>Play</button>
+          <label class="inline">Speed
+            <select id="speed" disabled>
+              <option value="1">1×</option>
+              <option value="0.5">½</option>
+              <option value="0.25">¼ (quarter speed)</option>
+            </select>
+          </label>
+          <span class="spacer"></span>
+          <button class="btn ghost step" data-step="-0.0333" disabled title="Back one frame (~33 ms)">−1 frame</button>
+          <button class="btn ghost step" data-step="-0.005" disabled title="Back 5 ms">−5 ms</button>
+          <button class="btn ghost step" data-step="0.005" disabled title="Forward 5 ms">+5 ms</button>
+          <button class="btn ghost step" data-step="0.0333" disabled title="Forward one frame (~33 ms)">+1 frame</button>
+        </div>
+        <div class="timeline">
+          <input type="range" id="timeline" min="0" max="1" step="0.001" value="0" disabled aria-label="Timeline">
+          <div id="ticks" class="ticks" aria-hidden="true"></div>
+        </div>
+        <div class="row small muted">
+          <span id="time-readout">0.000 s</span>
+          <span class="spacer"></span>
+          <span id="fps-readout"></span>
+        </div>
+        <div class="marks">
+          <div class="mark" data-mark="takeaway">
+            <button class="btn set" data-mark="takeaway" disabled>Set takeaway here</button>
+            <span class="mark-value" id="mv-takeaway">not set</span>
+            <span class="mark-src" id="ms-takeaway"></span>
+            <button class="btn ghost go" data-mark="takeaway" disabled title="Jump to this mark">Go</button>
+          </div>
+          <div class="mark" data-mark="top">
+            <button class="btn set" data-mark="top" disabled>Set top here</button>
+            <span class="mark-value" id="mv-top">not set</span>
+            <span class="mark-src" id="ms-top"></span>
+            <button class="btn ghost go" data-mark="top" disabled>Go</button>
+          </div>
+          <div class="mark" data-mark="impact">
+            <button class="btn set" data-mark="impact" disabled>Set impact here</button>
+            <span class="mark-value" id="mv-impact">not set</span>
+            <span class="mark-src" id="ms-impact"></span>
+            <button class="btn ghost go" data-mark="impact" disabled>Go</button>
+          </div>
+        </div>
+        <p class="hint">Takeaway = last still frame before the club moves. Top = frame where the club changes direction. Impact = closest visible frame to the ball. Use the step buttons to land on the exact frame, then press Set.</p>
+        <div class="row wrap">
+          <button id="estimate" class="btn ghost" disabled>Estimate marks with AI</button>
+          <span id="estimate-note" class="small muted"></span>
+          <button id="use-estimates" class="btn ghost" hidden>Use AI estimates as marks</button>
+          <span class="spacer"></span>
+          <button id="analyze" class="btn primary" disabled>Analyze these marks</button>
+        </div>
+        <div id="progress" class="progress" hidden><div class="bar"></div><span class="label"></span></div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-tempo">
+      <h2>3. Tempo (video time)</h2>
+      <table class="kv">
+        <tr><th>Backswing</th><td id="t-back">–</td><td class="muted small">top − takeaway</td></tr>
+        <tr><th>Downswing</th><td id="t-down">–</td><td class="muted small">impact − top</td></tr>
+        <tr><th>Tempo</th><td id="t-ratio">–</td><td class="muted small">backswing ÷ downswing</td></tr>
+      </table>
+      <div id="t-errors" class="errors"></div>
+      <div id="t-flags" class="small warn"></div>
+      <div class="row wrap small">
+        <button id="save-ref" class="btn ghost" disabled>Save as a shot I struck well</button>
+        <span id="ref-readout" class="muted"></span>
+        <button id="clear-ref" class="btn ghost" hidden>Clear</button>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-checks">
+      <h2>4. Clip and tracking checks</h2>
+      <ul id="checks" class="checks"><li class="muted">Run the analysis to see checks.</li></ul>
+    </section>
+
+    <section class="panel wide" id="panel-frames">
+      <h2>5. The three frames (real detections)</h2>
+      <p class="hint">Green = detected joints on the decoded frame. Red ring = visibility under 0.60. If a skeleton is wrong, use Go, step a frame, and set the mark again.</p>
+      <div class="frames" id="frames">
+        <figure class="frame" data-mark="takeaway"><canvas></canvas><figcaption>Takeaway</figcaption><div class="neighbors"></div></figure>
+        <figure class="frame" data-mark="top"><canvas></canvas><figcaption>Top</figcaption><div class="neighbors"></div></figure>
+        <figure class="frame" data-mark="impact"><canvas></canvas><figcaption>Impact</figcaption><div class="neighbors"></div></figure>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-measure">
+      <h2>6. Measurements</h2>
+      <div id="measure-dtl" hidden>
+        <h3>Torso tilt from vertical (down the line)</h3>
+        <table class="kv">
+          <tr><th>At takeaway</th><td id="m-tilt-a">–</td><td class="muted small">median of 3 frames</td></tr>
+          <tr><th>Near impact</th><td id="m-tilt-b">–</td><td class="muted small">median of 3 frames</td></tr>
+          <tr><th>Change</th><td id="m-tilt-d">–</td><td class="muted small">impact − takeaway</td></tr>
+          <tr><th>Spread</th><td id="m-tilt-s">–</td><td class="muted small">max range across nearby frames</td></tr>
+        </table>
+        <p class="small muted">atan2(|shoulderMidX − hipMidX|, hipMidY − shoulderMidY) in pixels, y down. 0° = upright.</p>
+      </div>
+      <div id="measure-faceon" hidden>
+        <h3>Hip midpoint shift, takeaway → top (face-on)</h3>
+        <table class="kv">
+          <tr><th>Shift</th><td id="m-hip-px">–</td><td class="muted small">pixels on screen</td></tr>
+          <tr><th>Stance width</th><td id="m-hip-st">–</td><td class="muted small">ankle separation at takeaway</td></tr>
+          <tr><th>Shift</th><td id="m-hip-pct">–</td><td class="muted small">% of stance width</td></tr>
+          <tr><th>Direction</th><td id="m-hip-dir">–</td><td class="muted small">on screen / relative to target</td></tr>
+        </table>
+        <p class="small muted">This is visible movement of the tracked hip points, not foot pressure.</p>
+      </div>
+      <div id="measure-none" class="muted">Run the analysis to see measurements.</div>
+    </section>
+
+    <section class="panel wide" id="panel-feedback">
+      <h2>7. One thing to try</h2>
+      <div id="feedback" class="feedback muted">Waiting for an analysis.</div>
+    </section>
+  </main>
+
+  <footer class="foot small muted">
+    <span id="engine-info"></span> · Sources and method: see SOURCES.md and README.md in the project folder. Keeps clips and body data on this device.
+  </footer>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
