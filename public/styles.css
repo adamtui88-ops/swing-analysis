@@ -168,3 +168,26 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 .dialog-body ul { padding-left: 1.1rem; margin: .3rem 0 .8rem; }
 .dialog-body li { margin: .3rem 0; }
 .dialog-body .btn { margin-top: .4rem; }
+
+/* camera dialog */
+dialog.camera { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border-radius: 0; background: #000; color: #fff; display: none; flex-direction: column; }
+dialog.camera[open] { display: flex; }
+.cam-top { display: flex; align-items: center; gap: .5rem; padding: .5rem .6rem; padding-top: max(.5rem, env(safe-area-inset-top)); }
+.cam-top .chip { background: rgba(255,255,255,.14); border-color: transparent; color: #fff; }
+.cam-status { flex: 1; text-align: center; font-size: .88rem; font-weight: 600; }
+.cam-status.rec { color: #ff6b6b; }
+.cam-status.ok { color: #7bd79b; }
+.cam-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.cam-stage video, .cam-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.cam-stage.mirror video, .cam-stage.mirror canvas { transform: scaleX(-1); }
+.cam-hint { position: absolute; bottom: 10px; left: 0; right: 0; text-align: center; font-size: .82rem; color: rgba(255,255,255,.85); text-shadow: 0 1px 3px rgba(0,0,0,.8); pointer-events: none; }
+.cam-bar { display: flex; align-items: center; gap: .6rem; padding: .7rem .8rem; padding-bottom: max(.7rem, env(safe-area-inset-bottom)); background: #000; }
+.cam-bar select { background: #222; color: #fff; border-color: #444; }
+.cam-bar .seg { background: #222; }
+.cam-bar .seg-btn { color: #aaa; }
+.cam-bar .seg-btn.active { background: #444; color: #fff; }
+.rec-btn { margin-left: auto; width: 64px; height: 64px; border-radius: 50%; border: 4px solid #fff; background: #e53935; cursor: pointer; flex: 0 0 auto; }
+.rec-btn.on { background: #fff; }
+.rec-btn.on::after { content: ""; display: block; width: 24px; height: 24px; margin: 0 auto; background: #e53935; border-radius: 4px; }
+.rec-btn:disabled { opacity: .4; }
+.cam-info { color: #aaa; text-align: right; white-space: nowrap; font-size: .72rem; }

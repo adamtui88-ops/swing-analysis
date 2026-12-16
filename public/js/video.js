@@ -32,6 +32,22 @@ export function loadClip(video, file) {
     };
     const onMeta = () => {
       cleanup();
+      if (video.duration === Infinity) {
+        // Chrome writes no duration into MediaRecorder WebM files; seeking far past
+        // the end makes the browser compute it, then we come back to the start.
+        const onDur = () => {
+          if (!Number.isFinite(video.duration)) return;
+          video.removeEventListener('durationchange', onDur);
+          video.currentTime = 0;
+          video.addEventListener('seeked', finish, { once: true });
+        };
+        video.addEventListener('durationchange', onDur);
+        video.currentTime = 1e101;
+        return;
+      }
+      finish();
+    };
+    const finish = () => {
       const { duration, videoWidth, videoHeight } = video;
       if (!(videoWidth > 0 && videoHeight > 0)) {
         URL.revokeObjectURL(url);

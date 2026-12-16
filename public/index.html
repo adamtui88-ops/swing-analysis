@@ -25,6 +25,7 @@
           <input type="file" id="file" accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov">
           <span class="btn">Choose MP4 or WebM</span>
         </label>
+        <button id="record" class="btn ghost" type="button">● Record with camera</button>
         <select id="view" aria-label="Camera view">
           <option value="dtl">Down the line</option>
           <option value="faceon">Face-on</option>
@@ -39,6 +40,7 @@
         <span id="engine-status" class="pill pill-muted" role="status">Loading pose engine…</span>
       </div>
       <div id="clip-info" class="muted small"></div>
+      <div id="rec-info" class="row small" hidden><span class="muted">Recorded in the browser.</span><a id="rec-download" class="chip" download>Download clip</a></div>
     </section>
 
     <section class="card stage-card">
@@ -186,6 +188,33 @@
     <footer class="foot small muted"><span id="engine-info"></span></footer>
   </div>
 
+  <dialog id="camera" class="camera" aria-label="Record a swing">
+    <div class="cam-top">
+      <button id="cam-close" class="chip" type="button">✕ Close</button>
+      <span id="cam-status" class="cam-status" role="status">Opening camera…</span>
+      <button id="cam-flip" class="chip" type="button">Flip</button>
+    </div>
+    <div class="cam-stage">
+      <video id="cam-video" playsinline muted autoplay></video>
+      <canvas id="cam-overlay"></canvas>
+      <div id="cam-hint" class="cam-hint">Fit your whole body inside the frame</div>
+    </div>
+    <div class="cam-bar">
+      <div class="seg" id="cam-mode">
+        <button class="seg-btn active" data-mode="auto" type="button">Auto</button>
+        <button class="seg-btn" data-mode="manual" type="button">Manual</button>
+      </div>
+      <select id="cam-max" aria-label="Maximum length">
+        <option value="5">5 s</option>
+        <option value="7" selected>7 s</option>
+        <option value="10">10 s</option>
+        <option value="15">15 s</option>
+      </select>
+      <button id="cam-rec" class="rec-btn" type="button" aria-label="Record"></button>
+      <span id="cam-info" class="small cam-info"></span>
+    </div>
+  </dialog>
+
   <dialog id="info">
     <form method="dialog" class="dialog-body">
       <h2>How to film one swing</h2>
@@ -195,6 +224,7 @@
         <li><strong>Face-on:</strong> camera square to your chest, level, at hand height, then tell Swing Lab which side the target is on.</li>
         <li><strong>Light and speed:</strong> good even light, nothing moving behind you, normal speed (not slow-mo), one swing per clip, 2 to 10 s, MP4 or WebM.</li>
         <li><strong>Only you in frame,</strong> filling at least a fifth of the frame height.</li>
+        <li><strong>Record with camera:</strong> prop the phone at hand height behind you, press Record, and in Auto mode the app starts recording once you hold your address still inside the green brackets and stops after it sees the hands go up and come back down. The recording never leaves the phone; use Download to keep it.</li>
       </ul>
       <h2>What this can and cannot show</h2>
       <p class="small">One 2D camera, on-device pose tracking. Measured: tempo from video timestamps, torso tilt (down the line), hip shift (face-on), head height change, with quality gates. Not measured: clubface, club path, ball flight, speed, 3D rotation, force. Coaching ideas are labelled and sourced in SOURCES.md. Nothing leaves this device.</p>

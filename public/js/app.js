@@ -8,6 +8,7 @@ import { PoseEngine, drawPose } from './pose.js';
 import { loadClip, seekTo, decodeFrame, scanClip, sampleLuminance, SCAN_W, SCAN_H } from './video.js';
 import { buildFeedback } from './feedback.js';
 import { drawTrace, drawTimeline } from './draw.js';
+import { CameraSession } from './camera.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -22,6 +23,9 @@ const els = {
   mDtl: $('measure-dtl'), mFaceon: $('measure-faceon'), mHead: $('measure-head'), mNone: $('measure-none'),
   mode: $('mode'), infoBtn: $('info-btn'), info: $('info'), scanToggle: $('scan-toggle'), trace: $('trace'), traceNote: $('trace-note'),
   metrics: $('metrics'), timelineCanvas: $('timeline-canvas'), sound: $('sound'),
+  record: $('record'), camera: $('camera'), camVideo: $('cam-video'), camOverlay: $('cam-overlay'), camStatus: $('cam-status'),
+  camHint: $('cam-hint'), camClose: $('cam-close'), camFlip: $('cam-flip'), camMode: $('cam-mode'), camMax: $('cam-max'), camRec: $('cam-rec'), camInfo: $('cam-info'),
+  recInfo: $('rec-info'), recDownload: $('rec-download'),
 };
 const MARKS = ['takeaway', 'top', 'impact'];
 
@@ -113,6 +117,7 @@ function resetForNewClip() {
   els.overlay.getContext('2d').clearRect(0, 0, els.overlay.width, els.overlay.height);
   els.ticks.innerHTML = '';
   els.useEstimates.hidden = true;
+  els.recInfo.hidden = true;
   els.estimateNote.textContent = '';
   els.fps.textContent = '';
   els.checks.innerHTML = '<li class="muted">Run the analysis to see checks.</li>';
@@ -725,6 +730,75 @@ function renderFeedback(fb) {
     </details>`;
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+// ---------- live camera recording ----------
+let camera = null;
+function camStatus(text, kind = 'info') {
+  els.camStatus.textContent = text;
+  els.camStatus.className = `cam-status ${kind}`;
+  els.camRec.classList.toggle('on', !!camera?.recording);
+}
+async function openCamera() {
+  if (!state.engine.ready) { showBanner('The pose engine is not ready yet.'); return; }
+  showBanner('');
+  if (els.camera.showModal) els.camera.showModal(); else els.camera.setAttribute('open', '');
+  camStatus('Opening camera…');
+  camera = camera || new CameraSession({
+    video: els.camVideo, canvas: els.camOverlay,
+    onStatus: camStatus,
+    onError: (e) => camStatus(e.message, 'info'),
+    onClip: (file, meta) => {
+      closeCamera();
+      state.recording = { file, meta };
+      onFileChosen(file).then(() => {
+        if (state.clip?.name !== file.name) return;
+        els.recInfo.hidden = false;
+        els.recDownload.href = state.clip.url;
+        els.recDownload.download = file.name;
+      });
+    },
+  });
+  camera.mode = els.camMode.querySelector('.active').dataset.mode;
+  camera.maxSeconds = Number(els.camMax.value);
+  try {
+    const info = await camera.start();
+    els.camInfo.textContent = `${info.width}×${info.height}${info.fps ? ` ${Math.round(info.fps)} fps` : ''}`;
+    document.querySelector('.cam-stage').classList.toggle('mirror', info.facingMode === 'user');
+    camStatus(camera.mode === 'auto' ? 'Fit your whole body inside the frame' : 'Press record when ready');
+  } catch (e) {
+    camStatus(e.message, 'info');
+    els.camHint.textContent = 'You can still use "Choose MP4 or WebM" to open a clip filmed with the camera app.';
+  }
+}
+function closeCamera() {
+  camera?.stopStream();
+  if (els.camera.open) els.camera.close();
+}
+els.record.addEventListener('click', openCamera);
+els.camClose.addEventListener('click', closeCamera);
+els.camera.addEventListener('cancel', (e) => { e.preventDefault(); closeCamera(); });
+els.camFlip.addEventListener('click', async () => {
+  if (!camera || camera.recording) return;
+  try {
+    const info = await camera.flip();
+    document.querySelector('.cam-stage').classList.toggle('mirror', info.facingMode === 'user');
+  } catch (e) { camStatus(e.message, 'info'); }
+});
+for (const b of els.camMode.querySelectorAll('.seg-btn')) {
+  b.addEventListener('click', () => {
+    for (const x of els.camMode.querySelectorAll('.seg-btn')) x.classList.toggle('active', x === b);
+    camera?.setMode(b.dataset.mode);
+    els.camHint.textContent = b.dataset.mode === 'auto' ? 'Hold your address inside the brackets; recording starts and stops by itself' : 'Press the red button to start and stop';
+  });
+}
+els.camMax.addEventListener('change', () => { if (camera) camera.maxSeconds = Number(els.camMax.value); });
+els.camRec.addEventListener('click', () => {
+  if (!camera?.stream) return;
+  if (camera.recording) camera.stopRecording();
+  else camera.startRecording('manual');
+  camStatus(camera.recording ? 'Recording.' : 'Stopping…', 'rec');
+});
+window.__swingLabCamera = () => camera; // tests only
 
 // ---------- wire up ----------
 els.file.addEventListener('change', () => onFileChosen(els.file.files[0]));

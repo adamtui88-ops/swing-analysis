@@ -225,6 +225,47 @@ test('when the browser blocks automatic playback (iOS Low Power Mode) the clip i
   await p3.close();
 });
 
+test('live camera: framing feedback, manual recording, and the recording loads as a clip', async () => {
+  // A separate browser with Chromium's fake camera fed from a still photo of a person.
+  const cam = await chromium.launch({ args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-video-capture=${fx('person-cam.y4m')}`] });
+  try {
+  const p4 = await cam.newPage({ viewport: { width: 390, height: 844 } });
+  const errs = [];
+  p4.on('pageerror', (e) => errs.push(e.message));
+  await p4.goto(base + '/');
+  await p4.waitForFunction(() => /ready/.test(document.getElementById('engine-status').textContent), null, { timeout: 60000 });
+  await p4.click('#record');
+  await p4.waitForFunction(() => document.getElementById('camera').open && window.__swingLabCamera()?.stream, null, { timeout: 30000 });
+  // the fit check runs on real detections of the fake feed
+  await p4.waitForFunction(() => window.__swingLabCamera().fit.ok, null, { timeout: 30000 });
+  const auto = await p4.evaluate(() => ({ status: document.getElementById('cam-status').textContent, w: document.getElementById('cam-overlay').width, h: document.getElementById('cam-overlay').height }));
+  assert.match(auto.status, /Good framing/);
+  assert.deepEqual([auto.w, auto.h], [480, 640]);
+  // auto mode: a still address starts a recording, and with no swing it is discarded at the limit
+  await p4.selectOption('#cam-max', '5');
+  await p4.waitForFunction(() => window.__swingLabCamera().recording, null, { timeout: 5000 });
+  await p4.waitForFunction(() => !window.__swingLabCamera().recording, null, { timeout: 10000 });
+  await p4.waitForFunction(() => /No swing seen/.test(document.getElementById('cam-status').textContent), null, { timeout: 5000 });
+  assert.equal(await p4.evaluate(() => window.__swingLab.clip), null, 'a discarded auto recording never becomes a clip');
+  // manual: record two seconds and stop
+  await p4.click('#cam-mode .seg-btn[data-mode=manual]');
+  await p4.click('#cam-rec');
+  await p4.waitForFunction(() => window.__swingLabCamera().recording, null, { timeout: 5000 });
+  await p4.waitForTimeout(2000);
+  await p4.click('#cam-rec');
+  await p4.waitForFunction(() => window.__swingLab.clip !== null && document.getElementById('progress').hidden && window.__swingLab.busy === false, null, { timeout: 60000 });
+  const s = await p4.evaluate(() => ({ open: document.getElementById('camera').open, name: window.__swingLab.clip.name, dur: window.__swingLab.clip.duration, w: window.__swingLab.clip.width, h: window.__swingLab.clip.height, recInfo: !document.getElementById('rec-info').hidden, download: document.getElementById('rec-download').getAttribute('download'), banner: document.getElementById('banner').textContent }));
+  assert.equal(s.open, false, 'camera dialog closes after recording');
+  assert.match(s.name, /^swing-.*\.(mp4|webm)$/);
+  assert.ok(s.dur > 1.5 && s.dur < 4, `recorded ${s.dur} s`);
+  assert.deepEqual([s.w, s.h], [480, 640]);
+  assert.equal(s.recInfo, true);
+  assert.equal(s.download, s.name);
+  assert.match(s.banner, /Nothing moves|^$/); // a still photo may be rejected as still; the file itself loaded
+  assert.deepEqual(errs, []);
+  } finally { await cam.close(); }
+});
+
 test('a missing model file gives a helpful error', async () => {
   const p2 = await browser.newPage();
   await p2.route('**/vendor/models/pose_landmarker_lite.task', (route) => route.fulfill({ status: 404, body: 'missing' }));
