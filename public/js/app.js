@@ -914,7 +914,10 @@ async function openCamera() {
     video: els.camVideo, canvas: els.camOverlay,
     onStatus: camStatus,
     onError: (e) => camStatus(e.message, 'info'),
-    onRate: (rate, errors) => { els.camInfo.textContent = `${camera.video.videoWidth}×${camera.video.videoHeight} · ${rate}/s tracking${errors ? ` · ${errors} errors` : ''}`; },
+    onRate: (rate, errors, why, readyState) => {
+      const v = camera.video;
+      els.camInfo.textContent = `${v.videoWidth}×${v.videoHeight} · ${rate}/s tracking${errors ? ` · ${errors} errors` : ''}${why ? ` · ${why}` : rate === 0 ? ` · ran, no result (rs ${readyState}${v.paused ? ', paused' : ''})` : ''}`;
+    },
     onClip: (file, meta) => {
       closeCamera();
       state.recording = { file, meta };

@@ -143,7 +143,9 @@ export class CameraSession {
     const now = performance.now();
     const vw = this.video.videoWidth, vh = this.video.videoHeight;
     if (vw && vh && (this.canvas.width !== vw || this.canvas.height !== vh)) { this.canvas.width = vw; this.canvas.height = vh; }
-    if (now - this.lastDetect >= CAM.DETECT_INTERVAL_MS && this.video.readyState >= 2 && this.detector && vw && vh) {
+    // Why detection is not running, shown in the corner readout so a phone can be diagnosed.
+    this.skipWhy = !this.detector ? 'tracker not loaded' : !(vw && vh) ? `no video size (${vw}×${vh})` : (this.video.readyState < 2 && this.video.paused) ? `video not playing (readyState ${this.video.readyState})` : '';
+    if (now - this.lastDetect >= CAM.DETECT_INTERVAL_MS && !this.skipWhy) {
       this.lastDetect = now;
       let px = null;
       try {
@@ -162,10 +164,10 @@ export class CameraSession {
       this.lastPose = px;
       this.fit = fitCheck(px, vw, vh);
       this.stepAuto(px, now);
-      if (now - this.rateSince >= 1000) {
-        this.rate = this.detections; this.detections = 0; this.rateSince = now;
-        this.onRate?.(this.rate, this.detectErrors);
-      }
+    }
+    if (now - this.rateSince >= 1000) {
+      this.rate = this.detections; this.detections = 0; this.rateSince = now;
+      this.onRate?.(this.rate, this.detectErrors, this.skipWhy, this.video.readyState);
     }
     this.draw();
     if (this.recording && (now - this.recordStart) / 1000 >= this.maxSeconds) {
