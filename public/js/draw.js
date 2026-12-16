@@ -66,6 +66,7 @@ export function drawTrace(canvas, data) {
   const pts = [];
   for (const s of samples) for (const p of s.px) if (p.visibility >= 0.5) pts.push(p);
   if (data?.pose) for (const p of data.pose) if (p.visibility >= 0.5) pts.push(p);
+  for (const p of data?.ball || []) pts.push({ x: p.x, y: p.y });
   if (!pts.length) {
     ctx.save();
     ctx.fillStyle = '#8a9089'; ctx.font = '13px system-ui, sans-serif'; ctx.textAlign = 'center';
@@ -105,6 +106,15 @@ export function drawTrace(canvas, data) {
     ctx.save();
     ctx.strokeStyle = GREEN; ctx.lineWidth = 4; ctx.lineCap = 'round';
     ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    ctx.restore();
+  }
+  // ball path (white dots), when the ball was traced
+  if (data.ball?.length > 1) {
+    ctx.save();
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); data.ball.forEach((p, i) => { const q = T(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); }); ctx.stroke();
+    ctx.setLineDash([]);
+    for (const p of data.ball) { const q = T(p); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(q.x, q.y, 3.5, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#555'; ctx.lineWidth = 1; ctx.stroke(); }
     ctx.restore();
   }
   // marks: hand position at takeaway / top / impact

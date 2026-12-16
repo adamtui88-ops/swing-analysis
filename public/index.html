@@ -60,6 +60,7 @@
             <span><i class="sw hand"></i>Hand path</span>
             <span><i class="sw torso"></i>Torso</span>
             <span><i class="sw mark"></i>Marks</span>
+            <span><i class="sw ball"></i>Ball</span>
           </div>
         </div>
       </div>
@@ -151,6 +152,46 @@
         <figure class="frame" data-mark="takeaway"><canvas></canvas><figcaption>Takeaway</figcaption><div class="neighbors"></div></figure>
         <figure class="frame" data-mark="top"><canvas></canvas><figcaption>Top</figcaption><div class="neighbors"></div></figure>
         <figure class="frame" data-mark="impact"><canvas></canvas><figcaption>Impact</figcaption><div class="neighbors"></div></figure>
+      </div>
+    </details>
+
+    <details class="card" id="panel-ball">
+      <summary>Ball start (2D, experimental)</summary>
+      <p class="hint">On-screen tracking of the ball for the first frames after it leaves. It needs a clip where the ball is clearly visible against the mat at rest, ideally 60 or 240 fps. Nothing here is distance, speed or curve: only where the ball went on screen.</p>
+      <div class="row wrap small">
+        <span class="muted">Rest frame (ball still on the tee):</span>
+        <div class="seg" id="ball-rest">
+          <button class="seg-btn" data-off="-2" type="button">impact −2</button>
+          <button class="seg-btn active" data-off="-1" type="button">impact −1</button>
+          <button class="seg-btn" data-off="0" type="button">impact</button>
+        </div>
+      </div>
+      <div class="ball-pick">
+        <canvas id="ball-canvas" class="ball-canvas"></canvas>
+        <div class="ball-zoom-wrap">
+          <canvas id="ball-zoom" width="160" height="160"></canvas>
+          <div class="row small">
+            <button class="chip nudge" data-dx="-1" data-dy="0" type="button">←</button>
+            <button class="chip nudge" data-dx="1" data-dy="0" type="button">→</button>
+            <button class="chip nudge" data-dx="0" data-dy="-1" type="button">↑</button>
+            <button class="chip nudge" data-dx="0" data-dy="1" type="button">↓</button>
+          </div>
+          <div id="ball-mark-readout" class="small muted">Tap the ball on the frame.</div>
+        </div>
+      </div>
+      <div class="row wrap">
+        <button id="trace-ball" class="btn primary" disabled>Trace the ball</button>
+        <span id="ball-note" class="small muted">Set the impact mark first.</span>
+      </div>
+      <div id="ball-result" hidden>
+        <table class="kv">
+          <tr><th>Frames tracked</th><td id="b-frames">–</td><td class="muted small">after the rest frame</td></tr>
+          <tr><th>First step</th><td id="b-step">–</td><td class="muted small">px per frame on screen, y down</td></tr>
+          <tr><th id="b-angle-label">Start angle</th><td id="b-angle">–</td><td class="muted small" id="b-angle-note">from horizontal, first 3 frames</td></tr>
+          <tr><th>Direction on screen</th><td id="b-dir">–</td><td class="muted small">first tracked frames</td></tr>
+        </table>
+        <div id="b-reasons" class="small warn"></div>
+        <div id="ball-strip" class="ball-strip"></div>
       </div>
     </details>
 

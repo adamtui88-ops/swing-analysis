@@ -9,6 +9,7 @@ import { loadClip, seekTo, decodeFrame, scanClip, sampleLuminance, SCAN_W, SCAN_
 import { buildFeedback } from './feedback.js';
 import { drawTrace, drawTimeline } from './draw.js';
 import { CameraSession } from './camera.js';
+import { trackBall, launchAngleDeg, BALL } from './ball.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -26,6 +27,8 @@ const els = {
   record: $('record'), camera: $('camera'), camVideo: $('cam-video'), camOverlay: $('cam-overlay'), camStatus: $('cam-status'),
   camHint: $('cam-hint'), camClose: $('cam-close'), camFlip: $('cam-flip'), camMode: $('cam-mode'), camMax: $('cam-max'), camRec: $('cam-rec'), camInfo: $('cam-info'),
   recInfo: $('rec-info'), recDownload: $('rec-download'),
+  ballRest: $('ball-rest'), ballCanvas: $('ball-canvas'), ballZoom: $('ball-zoom'), ballMarkReadout: $('ball-mark-readout'),
+  traceBall: $('trace-ball'), ballNote: $('ball-note'), ballResult: $('ball-result'), ballReasons: $('b-reasons'), ballStrip: $('ball-strip'),
 };
 const MARKS = ['takeaway', 'top', 'impact'];
 
@@ -48,6 +51,7 @@ const state = {
   showOverlay: true,
   poseScan: null,        // [{ t, px, hand, wrist, nose, tilt }] from "Scan swing"; drives traces + AI estimates
   stopAt: Infinity,
+  ball: null,            // { restOffset, restT, mark:{x,y}, result } 2D ball start tracking
 };
 window.__swingLab = state; // exposed for tests only; holds no clip data beyond what the page already has
 
@@ -113,6 +117,8 @@ function resetForNewClip() {
   state.analysis = null;
   state.poseScan = null;
   state.stopAt = Infinity;
+  state.ball = null;
+  resetBallUI();
   state.frameStep = 1 / 30;
   els.overlay.getContext('2d').clearRect(0, 0, els.overlay.width, els.overlay.height);
   els.ticks.innerHTML = '';
@@ -282,6 +288,7 @@ function refreshMarksUI() {
   els.saveRef.disabled = !tempo(state.marks).ok;
   renderTicks();
   renderTempo();
+  refreshBallPanel();
 }
 function renderTicks() {
   els.ticks.innerHTML = '';
@@ -380,6 +387,7 @@ function renderTrace(t) {
     currentT: t,
     pose: currentPoseAt(t),
     marks: markHands(),
+    ball: state.ball?.result?.points || [],
     placeholder: state.engine.ready ? 'Tap "Scan swing" to see the hand path' : 'Pose engine not ready',
   });
 }
@@ -646,6 +654,7 @@ async function runAnalysis() {
   }
   state.busy = false;
   if (hardFail) $('panel-checks').open = true; else $('panel-measure').open = true;
+  refreshBallPanel();
   await seekTo(video, state.marks.takeaway).catch(() => {});
   updateTimeUI();
 }
@@ -730,6 +739,164 @@ function renderFeedback(fb) {
     </details>`;
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+// ---------- ball start (2D) ----------
+const ballUI = { rgba: null, w: 0, h: 0 };
+function resetBallUI() {
+  ballUI.rgba = null;
+  const c = els.ballCanvas; c.width = 16; c.height = 9; c.getContext('2d').clearRect(0, 0, 16, 9);
+  els.ballZoom.getContext('2d').clearRect(0, 0, 160, 160);
+  els.ballMarkReadout.textContent = 'Tap the ball on the frame.';
+  els.ballResult.hidden = true;
+  els.ballStrip.innerHTML = '';
+  els.traceBall.disabled = true;
+  els.ballNote.textContent = 'Set the impact mark first.';
+}
+function ballRestOffset() { return Number(els.ballRest.querySelector('.active').dataset.off); }
+function ballRestTime() {
+  const step = Math.max(THRESHOLDS.NEIGHBOR_OFFSET_S, state.frameStep || 0) + 0.002;
+  return Math.max(0, state.marks.impact + ballRestOffset() * step);
+}
+let ballFrameToken = 0;
+async function refreshBallPanel() {
+  if (!state.clip || !Number.isFinite(state.marks.impact)) { resetBallUI(); return; }
+  const t = ballRestTime();
+  if (state.ball && Math.abs(state.ball.restT - t) < 1e-3 && ballUI.rgba) return;
+  const token = ++ballFrameToken;
+  els.ballNote.textContent = 'Decoding the rest frame…';
+  if (state.busy) return; // the analysis owns the video right now; the panel refreshes after it
+  try {
+    const canvas = document.createElement('canvas');
+    const { actual } = await decodeFrame(els.video, t, canvas);
+    if (token !== ballFrameToken) return;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ballUI.rgba = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    ballUI.w = canvas.width; ballUI.h = canvas.height;
+    els.ballCanvas.width = canvas.width; els.ballCanvas.height = canvas.height;
+    els.ballCanvas.getContext('2d').drawImage(canvas, 0, 0);
+    state.ball = { restOffset: ballRestOffset(), restT: actual, mark: state.ball?.mark && state.ball.restT === actual ? state.ball.mark : null, result: null };
+    els.ballResult.hidden = true; els.ballStrip.innerHTML = '';
+    els.ballNote.textContent = `Rest frame at ${actual.toFixed(3)} s. Tap the ball, then trace.`;
+    els.traceBall.disabled = !state.ball.mark;
+    drawBallMark();
+  } catch (e) { els.ballNote.textContent = e.message; }
+}
+function drawBallMark() {
+  const m = state.ball?.mark;
+  const c = els.ballCanvas, ctx = c.getContext('2d');
+  if (ballUI.rgba) {
+    const img = new ImageData(new Uint8ClampedArray(ballUI.rgba), ballUI.w, ballUI.h);
+    ctx.putImageData(img, 0, 0);
+  }
+  const z = els.ballZoom.getContext('2d');
+  z.clearRect(0, 0, 160, 160);
+  if (!m) return;
+  ctx.save(); ctx.strokeStyle = '#ff3b30'; ctx.lineWidth = Math.max(2, c.width / 400);
+  ctx.beginPath(); ctx.arc(m.x, m.y, Math.max(8, c.width / 60), 0, Math.PI * 2); ctx.stroke(); ctx.restore();
+  // 4× magnifier around the mark
+  z.imageSmoothingEnabled = false;
+  z.drawImage(c, m.x - 20, m.y - 20, 40, 40, 0, 0, 160, 160);
+  z.strokeStyle = '#ff3b30'; z.lineWidth = 1;
+  z.beginPath(); z.moveTo(80, 0); z.lineTo(80, 160); z.moveTo(0, 80); z.lineTo(160, 80); z.stroke();
+  els.ballMarkReadout.textContent = `Ball at ${m.x}, ${m.y} px`;
+}
+function setBallMark(x, y) {
+  if (!state.ball || !ballUI.rgba) return;
+  state.ball.mark = { x: Math.max(0, Math.min(ballUI.w - 1, Math.round(x))), y: Math.max(0, Math.min(ballUI.h - 1, Math.round(y))) };
+  state.ball.result = null;
+  els.ballResult.hidden = true; els.ballStrip.innerHTML = '';
+  els.traceBall.disabled = false;
+  drawBallMark();
+  renderTrace(els.video.currentTime || 0);
+}
+els.ballCanvas.addEventListener('click', (e) => {
+  const r = els.ballCanvas.getBoundingClientRect();
+  if (!r.width || !els.ballCanvas.width) return;
+  setBallMark(((e.clientX - r.left) / r.width) * els.ballCanvas.width, ((e.clientY - r.top) / r.height) * els.ballCanvas.height);
+});
+for (const b of document.querySelectorAll('.nudge')) b.addEventListener('click', () => { if (state.ball?.mark) setBallMark(state.ball.mark.x + Number(b.dataset.dx), state.ball.mark.y + Number(b.dataset.dy)); });
+for (const b of els.ballRest.querySelectorAll('.seg-btn')) {
+  b.addEventListener('click', () => {
+    for (const x of els.ballRest.querySelectorAll('.seg-btn')) x.classList.toggle('active', x === b);
+    refreshBallPanel();
+  });
+}
+els.traceBall.addEventListener('click', async () => {
+  if (!state.ball?.mark || state.busy || !state.clip) return;
+  state.busy = true;
+  const token = state.clipToken;
+  const video = els.video; video.pause();
+  const step = Math.max(THRESHOLDS.NEIGHBOR_OFFSET_S, state.frameStep || 0) + 0.002;
+  const canvas = document.createElement('canvas');
+  const frames = [{ t: state.ball.restT, rgba: ballUI.rgba }];
+  const bitmaps = [];
+  try {
+    let lastActual = state.ball.restT;
+    for (let i = 1; i <= BALL.MAX_FRAMES; i++) {
+      if (token !== state.clipToken) return;
+      const t = state.ball.restT + i * step;
+      if (t > state.clip.duration) break;
+      setProgress(i / BALL.MAX_FRAMES, `Decoding frame +${i} after the rest frame…`);
+      let { actual } = await decodeFrame(video, t, canvas);
+      if (Math.abs(actual - lastActual) < 1e-3) { ({ actual } = await decodeFrame(video, t + step * 0.5, canvas)); }
+      if (Math.abs(actual - lastActual) < 1e-3) continue; // same decoded frame, skip
+      lastActual = actual;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      frames.push({ t: actual, rgba: ctx.getImageData(0, 0, canvas.width, canvas.height).data });
+      bitmaps.push(await createImageBitmap(canvas));
+    }
+    const result = trackBall(frames, ballUI.w, ballUI.h, state.ball.mark);
+    state.ball.result = result;
+    renderBallResult(result, bitmaps, frames);
+  } catch (e) {
+    showBanner(e.message);
+  } finally {
+    setProgress(null);
+    state.busy = false;
+    await seekTo(video, state.marks.impact).catch(() => {});
+    updateTimeUI();
+  }
+});
+function renderBallResult(r, bitmaps, frames) {
+  els.ballResult.hidden = false;
+  $('b-frames').textContent = `${r.tracked} of ${frames.length - 1} decoded`;
+  $('b-step').textContent = r.velocity ? `${r.velocity.x > 0 ? '+' : ''}${r.velocity.x.toFixed(0)}, ${r.velocity.y > 0 ? '+' : ''}${r.velocity.y.toFixed(0)} px` : '–';
+  const view = els.view.value;
+  const angle = launchAngleDeg(r.points);
+  if (view === 'faceon') {
+    $('b-angle-label').textContent = 'Launch angle (on screen)';
+    $('b-angle').textContent = r.ok && Number.isFinite(angle) ? `${angle.toFixed(0)}°` : 'withheld';
+    $('b-angle-note').textContent = 'from horizontal, first 3 tracked frames; only valid with a level camera square to the target line';
+  } else {
+    $('b-angle-label').textContent = 'Rise on screen';
+    $('b-angle').textContent = r.ok && Number.isFinite(angle) ? `${angle.toFixed(0)}° (not a launch angle in this view)` : 'withheld';
+    $('b-angle-note').textContent = 'down the line, the ball moves away from the camera, so screen angles are not launch angles';
+  }
+  let dir = '–';
+  if (r.ok && r.points.length >= 3) {
+    const dx = r.points[r.points.length - 1].x - r.points[0].x;
+    const dy = r.points[r.points.length - 1].y - r.points[0].y;
+    dir = `${dx > 0 ? 'right' : 'left'} ${Math.abs(dx).toFixed(0)} px, ${dy < 0 ? 'up' : 'down'} ${Math.abs(dy).toFixed(0)} px over ${r.points.length - 1} frames`;
+    if (view === 'faceon' && els.target.value) dir += ` (target on the ${els.target.value})`;
+  }
+  $('b-dir').textContent = dir;
+  els.ballReasons.textContent = [...r.reasons, ...r.warnings].join(' ');
+  els.ballStrip.innerHTML = '';
+  r.points.slice(1).forEach((p, i) => {
+    const bmp = bitmaps[i]; if (!bmp) return;
+    const fig = document.createElement('figure');
+    const c = document.createElement('canvas');
+    const cx = Math.round(p.x), cy = Math.round(p.y), R = Math.max(40, Math.round(ballUI.w / 12));
+    c.width = 2 * R; c.height = 2 * R;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(bmp, cx - R, cy - R, 2 * R, 2 * R, 0, 0, 2 * R, 2 * R);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(R, R, Math.max(6, R / 5), 0, Math.PI * 2); ctx.stroke();
+    const cap = document.createElement('figcaption'); cap.textContent = `+${i + 1} · ${p.t.toFixed(3)} s · ${Math.round(p.x)},${Math.round(p.y)}`;
+    fig.append(c, cap); els.ballStrip.appendChild(fig);
+  });
+  $('panel-ball').open = true;
+  renderTrace(els.video.currentTime || 0);
+}
 
 // ---------- live camera recording ----------
 let camera = null;

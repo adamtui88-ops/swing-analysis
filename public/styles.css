@@ -92,7 +92,7 @@ select { padding: .35rem .6rem; border: 1px solid var(--line); border-radius: 99
 .chip-float[aria-pressed="true"] { background: rgba(31,111,67,.95); color: #fff; }
 .legend { position: absolute; left: 8px; right: 8px; bottom: 6px; display: flex; flex-wrap: wrap; gap: .25rem .6rem; font-size: .68rem; color: var(--muted); }
 .legend .sw { display: inline-block; width: 14px; height: 3px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
-.sw.hand { background: var(--orange); } .sw.torso { background: var(--green); } .sw.mark { background: var(--purple); }
+.sw.hand { background: var(--orange); } .sw.torso { background: var(--green); } .sw.mark { background: var(--purple); } .sw.ball { background: #fff; border: 1px solid #999; }
 
 /* metric chips */
 .metrics { display: flex; flex-wrap: wrap; gap: .35rem; }
@@ -191,3 +191,14 @@ dialog.camera[open] { display: flex; }
 .rec-btn.on::after { content: ""; display: block; width: 24px; height: 24px; margin: 0 auto; background: #e53935; border-radius: 4px; }
 .rec-btn:disabled { opacity: .4; }
 .cam-info { color: #aaa; text-align: right; white-space: nowrap; font-size: .72rem; }
+
+/* ball panel */
+.ball-pick { display: grid; grid-template-columns: minmax(0, 1fr) 176px; gap: .6rem; align-items: start; margin: .5rem 0; }
+@media (max-width: 520px) { .ball-pick { grid-template-columns: 1fr; } }
+.ball-canvas { width: 100%; background: #111; border-radius: 8px; display: block; cursor: crosshair; touch-action: manipulation; }
+#ball-zoom { width: 160px; height: 160px; border-radius: 8px; background: #111; display: block; image-rendering: pixelated; }
+.ball-zoom-wrap .row { margin-top: .3rem; gap: .25rem; }
+.ball-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: .4rem; margin-top: .5rem; }
+.ball-strip figure { margin: 0; }
+.ball-strip canvas { width: 100%; border-radius: 6px; background: #111; display: block; }
+.ball-strip figcaption { font-size: .72rem; color: var(--muted); }

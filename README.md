@@ -157,6 +157,42 @@ The browser suite generates synthetic clips with ffmpeg in `tests/fixtures/`
 Fixtures are never served by the app. Real swing tests need real swing videos;
 see "Pending" below.
 
+## Ball start (2D, experimental)
+
+The **Ball start** card tracks where the ball went on screen for the first frames
+after it leaves. It is deliberately limited to what one phone camera can show:
+
+- You choose the **rest frame** (impact −2, −1 or the impact frame: the last frame
+  where the ball still sits on the tee) and **tap the ball** on it; a 4× magnifier
+  and nudge buttons help on a phone.
+- `public/js/ball.js` samples the ball's colour and its surrounding background at
+  the tap, estimates the ball radius, then in each following frame (up to 12, one
+  per decoded frame) keeps pixels that match the ball colour **and** differ from
+  the rest frame, groups them into blobs, and follows the blob that continues the
+  path (first frame: strongest colour match that has moved at least 1.5 radii;
+  later frames: nearest to the predicted position among blobs scoring at least
+  30% of the best). It stops at the frame edge or when nothing matches.
+- Reported: frames tracked, first step in px per frame, direction on screen, and,
+  for **face-on** clips only, a launch angle from horizontal over the first three
+  tracked frames (valid only with a level camera square to the target line).
+  Down the line, the ball moves away from the camera, so the card says the screen
+  angle is not a launch angle.
+- Withheld with a reason when the tap has no colour contrast (grass, not the
+  ball), when the ball is not found in the first frame (wrong rest frame, or it
+  never moved), or when fewer than 3 frames were tracked.
+- Not measured, by design: distance, speed, apex, curve, spin, landing. Those
+  need a launch monitor; drawing a full flight from this data would be invention.
+
+Tests: `tests/ball.test.mjs` tracks a synthetic red ball across 7 frames with a
+static white object and a moving dark "club" as distractors (velocity and launch
+angle within 2°), and checks the three refusal cases. Browser test 12 does the
+whole flow on `tests/fixtures/ball.webm` (a red ball at rest until 1.0 s, then
+flying up and right at 18 px per frame) and checks that tapping the mat is
+refused. **Real-clip validation is pending**: in the two night-time down-the-line
+clips the ball at rest is hidden behind the golfer's hands and club, so there is
+nothing to tap. A daytime face-on clip at 60 or 240 fps with a contrasting ball
+is needed; mark that test as pending until then.
+
 ## Project layout
 
 ```
@@ -168,6 +204,7 @@ public/js/app.js        UI and analysis flow
 public/js/measure.js    all math and quality checks (pure, unit-tested)
 public/js/pose.js       Pose Landmarker wrapper and overlay drawing
 public/js/draw.js       trace pane (hand path, skeleton) and timeline curves
+public/js/ball.js       2D ball start tracking from decoded frames (pure, unit-tested)
 public/js/camera.js     live camera session: preview, live pose, auto capture, MediaRecorder
 public/js/capture.js    pure camera helpers (framing check, swing watcher, guide drawing)
 public/js/video.js      file loading, exact seeks, frame decoding, playback scan

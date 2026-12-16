@@ -266,6 +266,34 @@ test('live camera: framing feedback, manual recording, and the recording loads a
   } finally { await cam.close(); }
 });
 
+test('ball start: tap the ball on the rest frame, trace it through the following frames', async () => {
+  await openClip('ball.webm');
+  assert.doesNotMatch(await bannerText(), /blank|Nothing moves/); // the moving block makes it a moving clip
+  // impact mark at 1.000 s: the last frame where the ball is still at rest
+  await page.evaluate(async () => { const v = document.getElementById('video'); v.pause(); await new Promise((res) => { v.addEventListener('seeked', res, { once: true }); v.currentTime = 1.0; }); document.querySelector('.set[data-mark=impact]').click(); });
+  await page.evaluate(() => { document.getElementById('panel-ball').open = true; });
+  await page.click('#ball-rest .seg-btn[data-off="0"]');
+  await page.waitForFunction(() => /Tap the ball/.test(document.getElementById('ball-note').textContent), null, { timeout: 20000 });
+  const rest = await page.evaluate(() => window.__swingLab.ball.restT);
+  assert.ok(Math.abs(rest - 1.0) < 0.02, `rest frame ${rest}`);
+  // tap the ball (centre 127,307 in the 640×360 frame), slightly off-centre on purpose
+  await page.evaluate(() => { const c = document.getElementById('ball-canvas'); const r = c.getBoundingClientRect(); c.dispatchEvent(new MouseEvent('click', { clientX: r.left + (129 / 640) * r.width, clientY: r.top + (305 / 360) * r.height, bubbles: true })); });
+  assert.match(await text('#ball-mark-readout'), /Ball at 12[89], 30[456]/);
+  await page.click('#trace-ball');
+  await page.waitForFunction(() => window.__swingLab.ball?.result && window.__swingLab.busy === false, null, { timeout: 60000 });
+  const r = await page.evaluate(() => { const b = window.__swingLab.ball.result; return { ok: b.ok, tracked: b.tracked, v: b.velocity, pts: b.points.map((p) => [Math.round(p.x), Math.round(p.y)]), reasons: b.reasons, frames: document.getElementById('b-frames').textContent, dir: document.getElementById('b-dir').textContent, strip: document.querySelectorAll('#ball-strip canvas').length }; });
+  assert.equal(r.ok, true, r.reasons.join(' '));
+  assert.ok(r.tracked >= 5, `tracked ${r.tracked}`);
+  assert.ok(Math.abs(r.v.x - 18) <= 3 && Math.abs(r.v.y + 7) <= 3, `velocity ${JSON.stringify(r.v)} points ${JSON.stringify(r.pts)}`);
+  assert.match(r.dir, /right \d+ px, up \d+ px/);
+  assert.equal(r.strip, r.tracked);
+  // the same tap on the mat, away from the ball, is refused with a reason
+  await page.evaluate(() => { const c = document.getElementById('ball-canvas'); const r = c.getBoundingClientRect(); c.dispatchEvent(new MouseEvent('click', { clientX: r.left + (400 / 640) * r.width, clientY: r.top + (250 / 360) * r.height, bubbles: true })); });
+  await page.click('#trace-ball');
+  await page.waitForFunction(() => window.__swingLab.ball?.result && window.__swingLab.busy === false, null, { timeout: 60000 });
+  assert.match(await text('#b-reasons'), /does not stand out|not found/);
+});
+
 test('a missing model file gives a helpful error', async () => {
   const p2 = await browser.newPage();
   await p2.route('**/vendor/models/pose_landmarker_lite.task', (route) => route.fulfill({ status: 404, body: 'missing' }));
