@@ -31,6 +31,7 @@ export class CameraSession {
     this.recordStart = null;
     this.recordReason = null;
     this.mimeType = pickMimeType();
+    this.detections = 0; this.detectErrors = 0; this.rate = 0; this.rateSince = performance.now();
   }
 
   get recording() { return !!this.recorder && this.recorder.state === 'recording'; }
@@ -140,17 +141,31 @@ export class CameraSession {
   loop() {
     if (!this.running) return;
     const now = performance.now();
-    if (now - this.lastDetect >= CAM.DETECT_INTERVAL_MS && this.video.readyState >= 2 && this.detector) {
+    const vw = this.video.videoWidth, vh = this.video.videoHeight;
+    if (vw && vh && (this.canvas.width !== vw || this.canvas.height !== vh)) { this.canvas.width = vw; this.canvas.height = vh; }
+    if (now - this.lastDetect >= CAM.DETECT_INTERVAL_MS && this.video.readyState >= 2 && this.detector && vw && vh) {
       this.lastDetect = now;
       let px = null;
       try {
-        const res = this.detector.detectForVideo(this.video, now);
+        // Detect on a downscaled copy of the frame: much faster on the CPU, and the
+        // normalised landmarks map back onto the full-size frame.
+        const src = this.scaledFrame(vw, vh);
+        const res = this.detector.detectForVideo(src, now);
         const lm = res.landmarks?.[0];
-        px = lm ? toPixels(lm, this.video.videoWidth, this.video.videoHeight) : null;
-      } catch (e) { this.onError?.(e); }
+        px = lm ? toPixels(lm, vw, vh) : null;
+        this.detections++;
+      } catch (e) {
+        this.detectErrors++;
+        this.notice(`Live tracking error: ${e.message}`, 'info', 4000);
+        this.onError?.(e);
+      }
       this.lastPose = px;
-      this.fit = fitCheck(px, this.video.videoWidth, this.video.videoHeight);
+      this.fit = fitCheck(px, vw, vh);
       this.stepAuto(px, now);
+      if (now - this.rateSince >= 1000) {
+        this.rate = this.detections; this.detections = 0; this.rateSince = now;
+        this.onRate?.(this.rate, this.detectErrors);
+      }
     }
     this.draw();
     if (this.recording && (now - this.recordStart) / 1000 >= this.maxSeconds) {
@@ -194,6 +209,16 @@ export class CameraSession {
     }
   }
 
+  /** The current camera frame scaled so its longer side is CAM.DETECT_MAX_SIDE px. */
+  scaledFrame(vw, vh) {
+    const k = Math.min(1, CAM.DETECT_MAX_SIDE / Math.max(vw, vh));
+    const w = Math.max(1, Math.round(vw * k)), h = Math.max(1, Math.round(vh * k));
+    const c = this.scratch || (this.scratch = document.createElement('canvas'));
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    c.getContext('2d', { willReadFrequently: true }).drawImage(this.video, 0, 0, w, h);
+    return c;
+  }
+
   draw() {
     const ctx = this.canvas.getContext('2d');
     const w = this.canvas.width, h = this.canvas.height;
@@ -222,6 +247,8 @@ export async function createLiveDetector() {
     minPosePresenceConfidence: 0.5,
     minTrackingConfidence: 0.5,
   });
-  try { return await make('GPU'); } catch { return make('CPU'); }
+  // CPU on purpose: it is the delegate the clip analysis already uses, so it is known to
+  // work on the same device; the GPU delegate silently returns nothing on some phones.
+  return make('CPU');
 }
 

@@ -96,8 +96,10 @@ large enough), Auto started at the address, reported backswing and downswing, an
 produced a 4.9 s MP4 that loaded at 30 fps (manual run, not in the test suite,
 because the clip is not committed).
 
-Limits: the live tracker runs the lite model on the device, so very old phones
-may drop below 15 detections per second; the auto trigger looks only at hand
+Limits: the live tracker runs the lite model on the CPU (the same delegate the
+clip analysis uses, because the GPU delegate returned nothing on a phone in
+testing) on a frame scaled to 480 px, and shows its rate in the corner (for
+example "12/s tracking"); very old phones may drop below 10 per second; the auto trigger looks only at hand
 height, so a practice swing also triggers it (as in the app it imitates); Chrome's
 WebM recordings carry no duration, which the loader works around by seeking to
 the end once.

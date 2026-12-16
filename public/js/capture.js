@@ -13,6 +13,7 @@ export const CAM = {
   AFTER_SWING_SECONDS: 1.5,    // keep recording this long after the downswing to capture the finish
   DETECT_INTERVAL_MS: 50,      // live detection at most every 50 ms
   LOST_SECONDS: 1.0,           // person lost for this long while waiting = back to searching
+  DETECT_MAX_SIDE: 480,        // live detection runs on a frame scaled to this longer side (px)
 };
 
 const MIME_CANDIDATES = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
